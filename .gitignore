@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.env
+data/
+logs/
+*.session
+*.session-journal
+*.db
+.superpowers/
+docs/resumes_hh_2026.md
+

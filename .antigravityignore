@@ -1,0 +1,10 @@
+.venv/
+data/
+logs/
+*.session
+*.session-journal
+*.db
+*.db-journal
+__pycache__/
+.pytest_cache/
+.env

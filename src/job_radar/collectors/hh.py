@@ -1,0 +1,223 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+from urllib.parse import urlencode
+
+import httpx
+from bs4 import BeautifulSoup
+
+from job_radar.config import ProfileConfig
+from job_radar.models import Vacancy
+
+logger = logging.getLogger(__name__)
+
+_BROWSER_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8",
+}
+_VACANCY_ID_RE = re.compile(r"/vacancy/(\d+)")
+
+
+def _format_compensation(comp: dict | None) -> str:
+    if not isinstance(comp, dict):
+        return ""
+    low = comp.get("from")
+    high = comp.get("to")
+    cur = comp.get("currencyCode") or "RUR"
+    cur_label = "₽" if cur in ("RUR", "RUB") else cur
+    if low and high:
+        return f"{low} – {high} {cur_label}"
+    if low:
+        return f"от {low} {cur_label}"
+    if high:
+        return f"до {high} {cur_label}"
+    return ""
+
+
+def _parse_initial_state(soup: BeautifulSoup) -> list[Vacancy]:
+    tpl = soup.find("template", id="HH-Lux-InitialState")
+    if tpl is None or not tpl.string:
+        return []
+    try:
+        payload = json.loads(tpl.string)
+    except json.JSONDecodeError:
+        logger.warning("HH initial state JSON decode failed, falling back to DOM")
+        return []
+
+    raw_vacancies = (
+        payload.get("vacancySearchResult", {}).get("vacancies")
+        if isinstance(payload, dict)
+        else None
+    )
+    if not isinstance(raw_vacancies, list):
+        return []
+
+    items: list[Vacancy] = []
+    for raw in raw_vacancies:
+        if not isinstance(raw, dict):
+            continue
+        vid = str(raw.get("vacancyId") or "").strip()
+        title = str(raw.get("name") or "").strip()
+        if not vid or not title:
+            continue
+        company = str((raw.get("company") or {}).get("name") or "").strip()
+        location = str((raw.get("area") or {}).get("name") or "").strip()
+        snippet = raw.get("snippet") or {}
+        req = str(snippet.get("requirement") or "").strip()
+        resp = str(snippet.get("responsibility") or "").strip()
+        work_formats = [
+            str(wf.get("id") or wf.get("name") or "")
+            for wf in (raw.get("workFormat") or [])
+            if isinstance(wf, dict)
+        ]
+        if any("REMOTE" in w.upper() for w in work_formats):
+            location = f"{location} (Удалённо)".strip()
+        desc = "\n".join(part for part in (req, resp) if part)
+        url = str((raw.get("links") or {}).get("desktop") or f"https://hh.ru/vacancy/{vid}")
+        pub = raw.get("publicationTime")
+        published_at = str(pub.get("$") if isinstance(pub, dict) else (pub or ""))
+        items.append(
+            Vacancy(
+                source="hh",
+                external_id=vid,
+                title=title,
+                company=company,
+                url=url.split("?")[0],
+                description=desc,
+                location=location,
+                salary=_format_compensation(raw.get("compensation")),
+                published_at=published_at,
+            )
+        )
+    return items
+
+
+def _parse_dom_fallback(soup: BeautifulSoup) -> list[Vacancy]:
+    items: list[Vacancy] = []
+    for link in soup.select('a[data-qa="serp-item__title"]'):
+        href = str(link.get("href") or "")
+        match = _VACANCY_ID_RE.search(href)
+        if not match:
+            continue
+        vid = match.group(1)
+        title = link.get_text(" ", strip=True)
+        card = link.find_parent(attrs={"data-qa": re.compile(r"vacancy-serp__vacancy")})
+        company = ""
+        location = ""
+        if card is not None:
+            emp = card.select_one('[data-qa="vacancy-serp__vacancy-employer"]')
+            addr = card.select_one('[data-qa="vacancy-serp__vacancy-address"]')
+            if emp:
+                company = emp.get_text(" ", strip=True)
+            if addr:
+                location = addr.get_text(" ", strip=True)
+        items.append(
+            Vacancy(
+                source="hh",
+                external_id=vid,
+                title=title,
+                company=company,
+                url=f"https://hh.ru/vacancy/{vid}",
+                description=title,
+                location=location,
+            )
+        )
+    return items
+
+
+def parse_hh_html(html: str) -> list[Vacancy]:
+    if not html or not html.strip():
+        return []
+    soup = BeautifulSoup(html, "html.parser")
+    items = _parse_initial_state(soup)
+    if items:
+        return items
+    return _parse_dom_fallback(soup)
+
+
+def parse_hh_vacancy_detail(html: str) -> str:
+    if not html or not html.strip():
+        return ""
+    soup = BeautifulSoup(html, "html.parser")
+    parts: list[str] = []
+    exp_el = soup.select_one('[data-qa="vacancy-experience"]')
+    if exp_el and exp_el.get_text(strip=True):
+        parts.append("Требуемый опыт работы: " + exp_el.get_text(" ", strip=True))
+    mode_els = [
+        el.get_text(" ", strip=True)
+        for el in soup.select(
+            '[data-qa="work-formats-text"], [data-qa="vacancy-view-employment-mode"]'
+        )
+        if el.get_text(strip=True)
+    ]
+    if mode_els:
+        parts.append("Формат: " + " | ".join(dict.fromkeys(mode_els)))
+    desc_el = soup.select_one('[data-qa="vacancy-description"]')
+    if desc_el:
+        text = desc_el.get_text("\n", strip=True)
+        if text:
+            parts.append(text)
+    skills = [
+        el.get_text(" ", strip=True)
+        for el in soup.select('[data-qa="skills-element"], [data-qa="bloko-tag__text"]')
+        if el.get_text(strip=True)
+    ]
+    if skills:
+        parts.append("Ключевые навыки: " + ", ".join(dict.fromkeys(skills)))
+    return "\n\n".join(parts)
+
+
+async def fetch_hh_vacancy_detail(url: str, client: httpx.AsyncClient) -> str:
+    if not url or "hh.ru/vacancy/" not in url:
+        return ""
+    try:
+        resp = await client.get(url, headers=_BROWSER_HEADERS, follow_redirects=True)
+        resp.raise_for_status()
+        return parse_hh_vacancy_detail(resp.text)
+    except Exception as exc:
+        logger.warning("Failed fetching HH detail %s: %s", url, exc)
+        return ""
+
+
+async def collect_hh(profile: ProfileConfig, client: httpx.AsyncClient) -> list[Vacancy]:
+    seen: set[str] = set()
+    collected: list[Vacancy] = []
+    # Targeted slices: all-Russia remote (area=113, work_format=REMOTE) and Rostov-on-Don (area=76),
+    # covering both noExperience and between1And3 (where most junior ML/DS roles live on HH).
+    slices = (
+        ("remote", {"area": 113, "work_format": "REMOTE", "experience": "noExperience"}),
+        ("remote", {"area": 113, "work_format": "REMOTE", "experience": "between1And3"}),
+        ("rostov", {"area": 76, "experience": "noExperience"}),
+        ("rostov", {"area": 76, "experience": "between1And3"}),
+    )
+    req_idx = 0
+    for query in profile.hh_queries:
+        for slice_name, extra in slices:
+            if req_idx > 0:
+                await asyncio.sleep(0.8)
+            req_idx += 1
+            params = urlencode(
+                {
+                    "text": query,
+                    "order_by": "publication_time",
+                    "search_period": 3,
+                    "items_on_page": 20,
+                    **extra,
+                }
+            )
+            url = f"https://hh.ru/search/vacancy?{params}"
+            resp = await client.get(url, headers=_BROWSER_HEADERS, follow_redirects=True)
+            resp.raise_for_status()
+            for item in parse_hh_html(resp.text):
+                if slice_name == "remote" and "удалён" not in item.location.lower():
+                    item.location = f"{item.location} (Удалённо)".strip()
+                if item.external_id not in seen:
+                    seen.add(item.external_id)
+                    collected.append(item)
+    return collected

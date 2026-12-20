@@ -1,0 +1,106 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+import yaml
+from pydantic import BaseModel, Field, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class CandidateProfile(BaseModel):
+    name: str
+    city: str = ""
+    github: str = ""
+    telegram: str = ""
+    resume_text: str
+
+
+class FilterConfig(BaseModel):
+    include_roles: list[str] = Field(default_factory=list)
+    exclude_roles: list[str] = Field(default_factory=list)
+    exclude_seniority: list[str] = Field(default_factory=list)
+    allowed_cities: list[str] = Field(default_factory=list)
+    remote_keywords: list[str] = Field(default_factory=list)
+    office_only_cities: list[str] = Field(default_factory=list)
+    resume_markers: list[str] = Field(default_factory=list)
+    scam_hard_block: list[str] = Field(default_factory=list)
+    scam_warning_shorteners: list[str] = Field(default_factory=list)
+    max_realistic_intern_salary_rub: int = 220000
+
+
+class ProfileConfig(BaseModel):
+    candidate: CandidateProfile
+    hh_queries: list[str] = Field(default_factory=list)
+    habr_queries: list[str] = Field(default_factory=list)
+    telegram_channels: list[str] = Field(default_factory=list)
+    filters: FilterConfig = Field(default_factory=FilterConfig)
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    tg_bot_token: str = ""
+    tg_owner_id: int = 0
+
+    tg_api_id: int | None = None
+    tg_api_hash: str = ""
+    tg_session_path: Path = Path("data/telethon_readonly")
+
+    telegram_proxy: str = ""
+
+    llm_base_url: str = "http://localhost:11434/v1"
+    llm_api_key: str = "ollama"
+    llm_model: str = "qwen2.5:7b"
+    llm_timeout_seconds: float = 60.0
+    max_llm_per_run: int = 35
+
+    scan_interval_minutes: int = 30
+    min_score: int = 6
+    db_path: Path = Path("data/job_radar.db")
+    profile_path: Path = Path("config/profile.yaml")
+
+    # Safe HH.ru auto-apply settings
+    auto_apply_enabled: bool = False
+    auto_apply_dry_run: bool = True
+    auto_apply_min_score: int = 8
+    auto_apply_daily_limit: int = 8
+    auto_apply_delay_min_sec: int = 45
+    auto_apply_delay_max_sec: int = 120
+    hh_profile_dir: Path = Path("data/hh_profile")
+
+    # Read-only IMAP reply tracker (Yandex Mail / any IMAP)
+    imap_host: str = "imap.yandex.ru"
+    imap_port: int = 993
+    imap_user: str = ""
+    imap_password: str = ""
+    imap_check_interval_minutes: int = 15
+
+    @field_validator("tg_api_id", "tg_owner_id", mode="before")
+    @classmethod
+    def _empty_str_to_default(cls, value: object, info) -> object:
+        if value == "":
+            return None if info.field_name == "tg_api_id" else 0
+        return value
+
+    @property
+    def telethon_enabled(self) -> bool:
+        return bool(self.tg_api_id and self.tg_api_hash.strip())
+
+    @property
+    def imap_enabled(self) -> bool:
+        return bool(self.imap_user.strip() and self.imap_password.strip())
+
+
+def load_settings(env_file: Path | None = None) -> Settings:
+    if env_file is not None:
+        return Settings(_env_file=env_file)
+    return Settings()
+
+
+def load_profile(path: Path) -> ProfileConfig:
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    return ProfileConfig.model_validate(raw)

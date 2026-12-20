@@ -1,0 +1,382 @@
+from __future__ import annotations
+
+import asyncio
+import html
+import logging
+
+from aiogram import Bot, Dispatcher, F, Router
+from aiogram.client.default import DefaultBotProperties
+from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram.enums import ParseMode
+from aiogram.filters import Command
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+
+from job_radar.config import ProfileConfig, Settings
+from job_radar.models import ApplyOutcome, EmailEvent, ScoredVacancy
+from job_radar.pipeline.runner import run_scan_cycle
+from job_radar.storage.db import JobDatabase
+from job_radar.trackers.email_imap import check_email_replies
+
+logger = logging.getLogger(__name__)
+
+
+def _esc(text: str) -> str:
+    return html.escape(text or "", quote=False)
+
+
+def format_vacancy_card(vacancy_id: int, scored: ScoredVacancy) -> str:
+    v = scored.vacancy
+    if scored.llm_used and scored.score is not None:
+        badge = f"⭐ <b>{scored.score}/10</b>"
+    else:
+        badge = "⚠️ <b>Без LLM-оценки</b> (Ollama недоступна)"
+
+    lines = [
+        f"{badge} · <code>{_esc(v.source)}</code>",
+        f"<b>{_esc(v.title)}</b>",
+    ]
+    meta_parts = [p for p in (v.company, v.location, v.salary) if p]
+    if meta_parts:
+        lines.append(" · ".join(_esc(p) for p in meta_parts))
+
+    if scored.summary:
+        lines.append("")
+        for bullet in scored.summary[:4]:
+            lines.append(f"• {_esc(bullet)}")
+
+    if scored.scam_flags:
+        lines.append("")
+        lines.append("<b>🚨 ОСТОРОЖНО (проверь перед откликом):</b>")
+        for flag in scored.scam_flags[:4]:
+            lines.append(f"  — {_esc(flag)}")
+
+    if v.description:
+        snippet = v.description.strip().replace("\n\n", "\n")
+        if len(snippet) > 450:
+            snippet = snippet[:447].rstrip() + "..."
+        lines.append("")
+        lines.append(f"<i>{_esc(snippet)}</i>")
+
+    text = "\n".join(lines)
+    if len(text) > 3950:
+        text = text[:3947] + "..."
+    return text
+
+
+def format_email_event_alert(event: EmailEvent) -> str:
+    badge_map = {
+        "interview": "🎉 <b>Приглашение / Собеседование!</b>",
+        "test_task": "🧪 <b>Тестовое задание от работодателя</b>",
+        "reply": "📩 <b>Ответ работодателя по почте</b>",
+        "rejection": "❌ <b>Отказ по отклику</b>",
+    }
+    badge = badge_map.get(event.category, "📩 <b>Событие по отклику</b>")
+    lines = [badge]
+    if event.matched_title or event.matched_company:
+        meta = " · ".join(p for p in (event.matched_title, event.matched_company) if p)
+        lines.append(f"Вакансия: <b>{_esc(meta)}</b>")
+    lines.append(f"От: <code>{_esc(event.sender[:120])}</code>")
+    lines.append(f"Тема: <b>{_esc(event.subject[:200])}</b>")
+    if event.snippet:
+        lines.append("")
+        lines.append(f"<i>{_esc(event.snippet[:400])}</i>")
+    return "\n".join(lines)[:3950]
+
+
+def build_vacancy_keyboard(vacancy_id: int, url: str, contact: str = "") -> InlineKeyboardMarkup:
+    top_row: list[InlineKeyboardButton] = []
+    if url and url.startswith(("http://", "https://")):
+        top_row.append(InlineKeyboardButton(text="🔗 Открыть вакансию", url=url))
+    if contact and contact.startswith(("http://", "https://")) and contact != url:
+        top_row.append(InlineKeyboardButton(text="💬 Написать HR", url=contact))
+
+    rows: list[list[InlineKeyboardButton]] = []
+    if top_row:
+        rows.append(top_row)
+    rows.append(
+        [
+            InlineKeyboardButton(text="📝 Письмо", callback_data=f"letter:{vacancy_id}"),
+            InlineKeyboardButton(text="✅ Откликнулся", callback_data=f"apply:{vacancy_id}"),
+            InlineKeyboardButton(text="❌ Скрыть", callback_data=f"skip:{vacancy_id}"),
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+class BotRuntimeState:
+    def __init__(self, auto_apply_enabled: bool = False) -> None:
+        self.paused: bool = False
+        self.auto_apply_enabled: bool = auto_apply_enabled
+        self.scan_lock = asyncio.Lock()
+
+
+def create_bot_and_dispatcher(
+    settings: Settings,
+    profile: ProfileConfig,
+    db: JobDatabase,
+    state: BotRuntimeState | None = None,
+) -> tuple[Bot, Dispatcher, BotRuntimeState]:
+    runtime = state or BotRuntimeState(auto_apply_enabled=settings.auto_apply_enabled)
+    session = AiohttpSession(proxy=settings.telegram_proxy) if settings.telegram_proxy else None
+    bot = Bot(
+        token=settings.tg_bot_token,
+        session=session,
+        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+    )
+    dp = Dispatcher()
+    router = Router()
+
+    def _is_owner(user_id: int | None) -> bool:
+        return settings.tg_owner_id != 0 and user_id == settings.tg_owner_id
+
+    async def _send_with_retry(text: str, reply_markup: InlineKeyboardMarkup | None = None) -> None:
+        last_exc: Exception | None = None
+        for attempt, delay in enumerate((0, 2, 5), start=1):
+            if delay:
+                await asyncio.sleep(delay)
+            try:
+                await bot.send_message(
+                    chat_id=settings.tg_owner_id,
+                    text=text,
+                    reply_markup=reply_markup,
+                    disable_web_page_preview=True,
+                )
+                return
+            except Exception as exc:
+                last_exc = exc
+                logger.warning("Telegram send attempt %d/3 failed: %r", attempt, exc)
+        if last_exc is not None:
+            raise last_exc
+
+    async def send_match(vacancy_id: int, scored: ScoredVacancy) -> None:
+        text = format_vacancy_card(vacancy_id, scored)
+        kb = build_vacancy_keyboard(vacancy_id, scored.vacancy.url, scored.vacancy.contact)
+        await _send_with_retry(text, reply_markup=kb)
+
+    async def send_apply_event(vacancy_id: int, scored: ScoredVacancy, outcome: ApplyOutcome) -> None:
+        title = _esc(scored.vacancy.title)
+        used = db.count_auto_applied_today()
+        limit = settings.auto_apply_daily_limit
+        if outcome.status == "applied":
+            msg = (
+                f"🚀 <b>Автоотклик отправлен ({used}/{limit} за сегодня)</b>\n"
+                f"Вакансия: <b>{title}</b>\n"
+                f"Статус: <code>waiting_reply</code> (ждём ответа)"
+            )
+        elif outcome.status == "dry_run":
+            msg = (
+                f"🧪 <b>[DRY-RUN] Автоотклик проверен (без отправки)</b>\n"
+                f"Вакансия: <b>{title}</b>\n"
+                f"Детали: {_esc(outcome.reason)}"
+            )
+        elif outcome.status == "needs_manual":
+            msg = (
+                f"✋ <b>Нужен ручной отклик</b>\n"
+                f"Вакансия: <b>{title}</b>\n"
+                f"Причина: {_esc(outcome.reason)}"
+            )
+        elif outcome.status == "captcha_or_auth":
+            runtime.auto_apply_enabled = False
+            msg = (
+                f"🛑 <b>Автоотклики поставлены на паузу!</b>\n"
+                f"Причина: {_esc(outcome.reason)}\n"
+                f"Проверь вход через <code>--login-hh</code>, затем включи снова: /auto_on"
+            )
+        else:
+            return
+        await _send_with_retry(msg)
+
+    async def send_email_event(event: EmailEvent) -> None:
+        if event.category == "rejection":
+            # Quietly recorded in SQLite stats without noisy alert
+            return
+        await _send_with_retry(format_email_event_alert(event))
+
+    @router.message(Command("start"))
+    async def cmd_start(message: Message) -> None:
+        if not _is_owner(message.from_user.id if message.from_user else None):
+            return
+        await message.answer(
+            "<b>ML Job Radar запущен.</b>\n\n"
+            "Команды:\n"
+            "/scan — запустить поиск прямо сейчас\n"
+            "/check_mail — проверить ответы в почте сейчас\n"
+            "/stats — воронка откликов и ответов\n"
+            "/status — статус источников, автооткликов и почты\n"
+            "/auto_on / /auto_off — вкл/выкл автоотклик на HH\n"
+            "/pause / /resume — пауза автоскана"
+        )
+
+    @router.message(Command("stats"))
+    async def cmd_stats(message: Message) -> None:
+        if not _is_owner(message.from_user.id if message.from_user else None):
+            return
+        st = db.get_stats()
+        waiting = st["waiting_reply"] + st["applied"]
+        await message.answer(
+            f"<b>Воронка ML Job Radar:</b>\n"
+            f"• Всего в базе: {st['total']}\n"
+            f"• Прислано тебе: {st['sent']}\n"
+            f"• Ждём ответа (откликнулся): {waiting} (авто сегодня: {st['auto_applied_today']}/{settings.auto_apply_daily_limit})\n"
+            f"• Нужен ручной отклик (тест/форма): {st['needs_manual']}\n"
+            f"• 🎉 Приглашения: {st['interview']} · 🧪 Тестовые: {st['test_task']} · 📩 Ответы: {st['replied']}\n"
+            f"• Отказы работодателей: {st['rejected_by_employer']}\n"
+            f"• Скрыто: {st['skipped']} · Отсеяно фильтром: {st['rejected']}"
+        )
+
+    @router.message(Command("status"))
+    async def cmd_status(message: Message) -> None:
+        if not _is_owner(message.from_user.id if message.from_user else None):
+            return
+        tg_mode = (
+            f"Telethon ({len(profile.telegram_channels)} каналов)"
+            if settings.telethon_enabled
+            else f"веб-лента t.me/s ({len(profile.telegram_channels)} каналов)"
+        )
+        used = db.count_auto_applied_today()
+        auto_mode = (
+            f"▶️ ВКЛ ({'DRY-RUN' if settings.auto_apply_dry_run else 'БОЕВОЙ'}, ≥{settings.auto_apply_min_score}/10, сегодня {used}/{settings.auto_apply_daily_limit})"
+            if runtime.auto_apply_enabled
+            else "⏸ ВЫКЛ (/auto_on)"
+        )
+        imap_mode = (
+            f"▶️ ВКЛ ({_esc(settings.imap_user)}, раз в {settings.imap_check_interval_minutes} мин)"
+            if settings.imap_enabled
+            else "⏸ ВЫКЛ (нет IMAP_USER/IMAP_PASSWORD в .env)"
+        )
+        await message.answer(
+            f"<b>Статус:</b> {'⏸ На паузе' if runtime.paused else '▶️ Активен'}\n"
+            f"• Интервал: каждые {settings.scan_interval_minutes} мин\n"
+            f"• Порог показа: ≥ {settings.min_score}/10\n"
+            f"• LLM: <code>{_esc(settings.llm_model)}</code>\n"
+            f"• HH.ru + Habr RSS: вкл\n"
+            f"• Telegram-каналы: {tg_mode}\n"
+            f"• Автоотклик HH: {auto_mode}\n"
+            f"• Почта (IMAP): {imap_mode}"
+        )
+
+    @router.message(Command("auto_on"))
+    async def cmd_auto_on(message: Message) -> None:
+        if not _is_owner(message.from_user.id if message.from_user else None):
+            return
+        runtime.auto_apply_enabled = True
+        mode = "DRY-RUN (без финальной отправки)" if settings.auto_apply_dry_run else "БОЕВОЙ"
+        await message.answer(
+            f"▶️ Автоотклик на HH включён ({mode}, порог ≥ {settings.auto_apply_min_score}/10, лимит {settings.auto_apply_daily_limit}/день)."
+        )
+
+    @router.message(Command("auto_off"))
+    async def cmd_auto_off(message: Message) -> None:
+        if not _is_owner(message.from_user.id if message.from_user else None):
+            return
+        runtime.auto_apply_enabled = False
+        await message.answer("⏸ Автоотклик на HH выключен. Карточки продолжат приходить как обычно.")
+
+    @router.message(Command("check_mail"))
+    async def cmd_check_mail(message: Message) -> None:
+        if not _is_owner(message.from_user.id if message.from_user else None):
+            return
+        if not settings.imap_enabled:
+            await message.answer("Почта не настроена: добавь `IMAP_USER` и `IMAP_PASSWORD` (пароль приложения Яндекса) в `.env`.")
+            return
+        await message.answer("📬 Проверяю почту (read-only)...")
+        events = await check_email_replies(settings, db)
+        for ev in events:
+            await send_email_event(ev)
+        await message.answer(f"✅ Проверка почты завершена. Новых событий по вакансиям: {len(events)}.")
+
+    @router.message(Command("pause"))
+    async def cmd_pause(message: Message) -> None:
+        if not _is_owner(message.from_user.id if message.from_user else None):
+            return
+        runtime.paused = True
+        await message.answer("⏸ Автосканирование на паузе. Вернуть: /resume")
+
+    @router.message(Command("resume"))
+    async def cmd_resume(message: Message) -> None:
+        if not _is_owner(message.from_user.id if message.from_user else None):
+            return
+        runtime.paused = False
+        await message.answer("▶️ Автосканирование возобновлено.")
+
+    @router.message(Command("scan"))
+    async def cmd_scan(message: Message) -> None:
+        if not _is_owner(message.from_user.id if message.from_user else None):
+            return
+        if runtime.scan_lock.locked():
+            await message.answer("⏳ Скан уже идёт, подожди немного.")
+            return
+        await message.answer("🔍 Запускаю поиск по источникам...")
+        async with runtime.scan_lock:
+            stats = await run_scan_cycle(
+                settings,
+                profile,
+                db,
+                on_match=send_match,
+                auto_apply_allowed=runtime.auto_apply_enabled,
+                on_apply_event=send_apply_event,
+            )
+        err_line = f"\n⚠️ Ошибки: {_esc('; '.join(stats.errors))}" if stats.errors else ""
+        auto_line = (
+            f" · Автоотклик: {stats.auto_applied} · Ручной: {stats.needs_manual}"
+            if (stats.auto_applied or stats.needs_manual)
+            else ""
+        )
+        await message.answer(
+            f"✅ Скан завершён:\n"
+            f"Собрано: {stats.collected} · Новых: {stats.new} · "
+            f"Прошли фильтр: {stats.prefiltered} · Прислано: {stats.sent}{auto_line}{err_line}"
+        )
+
+    @router.callback_query(F.data.startswith("letter:"))
+    async def cb_letter(callback: CallbackQuery) -> None:
+        if not _is_owner(callback.from_user.id):
+            await callback.answer()
+            return
+        vid = int(callback.data.split(":", 1)[1])
+        row = db.get_vacancy(vid)
+        if not row or not row.get("cover_letter"):
+            await callback.answer("Письмо не найдено", show_alert=True)
+            return
+        await callback.message.answer(f"<code>{_esc(row['cover_letter'][:3900])}</code>")
+        await callback.answer("Письмо отправлено — тапни, чтобы скопировать")
+
+    @router.callback_query(F.data.startswith("apply:"))
+    async def cb_apply(callback: CallbackQuery) -> None:
+        if not _is_owner(callback.from_user.id):
+            await callback.answer()
+            return
+        vid = int(callback.data.split(":", 1)[1])
+        db.mark_applied(vid, mode="manual", status="waiting_reply")
+        row = db.get_vacancy(vid)
+        kept_rows: list[list[InlineKeyboardButton]] = []
+        if row:
+            top: list[InlineKeyboardButton] = []
+            if row.get("url", "").startswith(("http://", "https://")):
+                top.append(InlineKeyboardButton(text="🔗 Открыть вакансию", url=row["url"]))
+            if row.get("contact", "").startswith(("http://", "https://")) and row["contact"] != row.get("url"):
+                top.append(InlineKeyboardButton(text="💬 Написать HR", url=row["contact"]))
+            if top:
+                kept_rows.append(top)
+            kept_rows.append(
+                [InlineKeyboardButton(text="📝 Письмо (✅ Ждём ответа)", callback_data=f"letter:{vid}")]
+            )
+        kb = InlineKeyboardMarkup(inline_keyboard=kept_rows) if kept_rows else None
+        await callback.message.edit_reply_markup(reply_markup=kb)
+        await callback.answer("✅ Статус: откликнулся / ждём ответа!")
+
+    @router.callback_query(F.data.startswith("skip:"))
+    async def cb_skip(callback: CallbackQuery) -> None:
+        if not _is_owner(callback.from_user.id):
+            await callback.answer()
+            return
+        vid = int(callback.data.split(":", 1)[1])
+        db.update_status(vid, "skipped")
+        await callback.message.edit_reply_markup(reply_markup=None)
+        await callback.answer("❌ Скрыто")
+
+    dp.include_router(router)
+    dp["send_match"] = send_match
+    dp["send_apply_event"] = send_apply_event
+    dp["send_email_event"] = send_email_event
+    return bot, dp, runtime
