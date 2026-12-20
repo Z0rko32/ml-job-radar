@@ -7,6 +7,7 @@ import sys
 
 import httpx
 
+from job_radar.applier.habr_playwright import login_habr_interactive
 from job_radar.applier.hh_playwright import login_hh_interactive
 from job_radar.bot.app import BotRuntimeState, create_bot_and_dispatcher
 from job_radar.collectors.habr import collect_habr
@@ -82,6 +83,13 @@ async def _cmd_login_hh() -> int:
     settings = load_settings()
     await login_hh_interactive(settings)
     print(f"Профиль HH сохранён в {settings.hh_profile_dir}")
+    return 0
+
+
+async def _cmd_login_habr() -> int:
+    settings = load_settings()
+    await login_habr_interactive(settings)
+    print(f"Сессия Habr Career сохранена в {settings.hh_profile_dir}")
     return 0
 
 
@@ -191,6 +199,7 @@ def main() -> None:
     parser.add_argument("--once", action="store_true", help="Run a single scan cycle and print matches")
     parser.add_argument("--auth-tg", action="store_true", help="Authorize read-only Telethon session once")
     parser.add_argument("--login-hh", action="store_true", help="Open browser to sign in to hh.ru for auto-apply")
+    parser.add_argument("--login-habr", action="store_true", help="Open browser to sign in to career.habr.com for auto-apply")
     args = parser.parse_args()
 
     if args.check_sources:
@@ -199,6 +208,8 @@ def main() -> None:
         code = asyncio.run(_cmd_auth_tg())
     elif args.login_hh:
         code = asyncio.run(_cmd_login_hh())
+    elif args.login_habr:
+        code = asyncio.run(_cmd_login_habr())
     elif args.once:
         code = asyncio.run(_cmd_once())
     else:

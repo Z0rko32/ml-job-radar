@@ -9,6 +9,8 @@ if errorlevel 1 (
     timeout /t 3 /nobreak >nul
 )
 
+powershell -NoProfile -Command "if (-not (Test-NetConnection -ComputerName 127.0.0.1 -Port 10809 -InformationLevel Quiet)) { Write-Host '[WARN] Proxy 127.0.0.1:10809 is NOT reachable. Turn on Happ or Telegram bot/channels will fail to connect!' -ForegroundColor Yellow }"
+
 echo Starting ML Job Radar...
 uv run python -m job_radar.main
 pause

@@ -159,3 +159,30 @@ def test_scam_soft_warnings_flag_suspicious_salary_and_shorteners(profile):
     )
     assert r.passed is True
     assert len(r.scam_flags) >= 2
+
+
+def test_rejects_foreign_language_and_usdt_scam(profile):
+    r_de = evaluate_vacancy(
+        _v("German speaking Data Scientist", "Remote, Python, Machine Learning, PyTorch, SQL."),
+        profile,
+    )
+    assert r_de.passed is False
+
+    r_es = evaluate_vacancy(
+        _v(
+            "AI Engineer",
+            "Gratia orquestratio de agentes con Python, LLM, FastAPI y Docker para clientes internacionales.",
+        ),
+        profile,
+    )
+    assert r_es.passed is False
+
+    r_usdt = evaluate_vacancy(
+        _v(
+            "ML Researcher",
+            "Удалённо. Выплаты в USDT еженедельно, Python, PyTorch, анализ данных.",
+        ),
+        profile,
+    )
+    assert r_usdt.passed is False
+    assert "scam" in r_usdt.reason

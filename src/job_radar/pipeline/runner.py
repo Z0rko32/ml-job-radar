@@ -7,6 +7,7 @@ from collections.abc import Awaitable, Callable
 
 import httpx
 
+from job_radar.applier.habr_playwright import apply_habr_vacancy
 from job_radar.applier.hh_playwright import apply_hh_vacancy
 from job_radar.collectors.habr import collect_habr
 from job_radar.collectors.hh import collect_hh, fetch_hh_vacancy_detail
@@ -95,7 +96,8 @@ async def run_scan_cycle(
         stats.collected = len(raw_vacancies)
         llm_calls = 0
         apply_attempts_this_run = 0
-        can_auto_apply = auto_apply_allowed
+        can_auto_apply_hh = auto_apply_allowed
+        can_auto_apply_habr = auto_apply_allowed
 
         for vacancy in raw_vacancies:
             if db.is_duplicate(vacancy):
@@ -156,10 +158,13 @@ async def run_scan_cycle(
                         continue
                 stats.sent += 1
 
-                # Safe HH auto-apply for high-score, zero-scam-flag HH vacancies within daily limit
+                # Safe HH & Habr auto-apply for high-score, zero-scam-flag vacancies within daily limit
+                source_allowed = (
+                    (vacancy.source == "hh" and can_auto_apply_hh)
+                    or (vacancy.source == "habr" and can_auto_apply_habr)
+                )
                 if (
-                    can_auto_apply
-                    and vacancy.source == "hh"
+                    source_allowed
                     and scored.score is not None
                     and scored.score >= settings.auto_apply_min_score
                     and not scored.scam_flags
@@ -171,9 +176,14 @@ async def run_scan_cycle(
                         await asyncio.sleep(random.uniform(low, high))
 
                     apply_attempts_this_run += 1
-                    outcome = await apply_hh_vacancy(
-                        vacancy, scored.cover_letter, settings, profile=profile
-                    )
+                    if vacancy.source == "hh":
+                        outcome = await apply_hh_vacancy(
+                            vacancy, scored.cover_letter, settings, profile=profile
+                        )
+                    else:
+                        outcome = await apply_habr_vacancy(
+                            vacancy, scored.cover_letter, settings
+                        )
 
                     if outcome.status == "applied":
                         db.mark_applied(vacancy_id, mode="auto", status="waiting_reply")
@@ -186,7 +196,10 @@ async def run_scan_cycle(
                     elif outcome.status == "captcha_or_auth":
                         db.mark_needs_manual(vacancy_id, outcome.reason)
                         stats.needs_manual += 1
-                        can_auto_apply = False
+                        if vacancy.source == "hh":
+                            can_auto_apply_hh = False
+                        else:
+                            can_auto_apply_habr = False
 
                     if on_apply_event is not None:
                         try:

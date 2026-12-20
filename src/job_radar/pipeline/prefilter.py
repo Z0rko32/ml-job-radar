@@ -24,7 +24,30 @@ _FAKE_REMOTE_AFTER_PROBATION_RE = re.compile(
     r"испытательн\w+\s+срок\w*[^.\n]{0,60}(?:удален|удалён)",
     re.IGNORECASE,
 )
+_FOREIGN_ONLY_MARKERS = (
+    "german speaking",
+    "french speaking",
+    "spanish speaking",
+    "english native",
+    "us only",
+    "eu only",
+    "uk only",
+    "remote - us",
+    "remote - eu",
+    "remote - united states",
+)
+_RF_MENTION_RE = re.compile(r"(?:\bрф\b|росси|москв|ростов|спб|₽|\bруб\b)", re.IGNORECASE)
 _MIDDLE_ONLY_PATTERNS = {r"\bmiddle\b", r"\bмидл\b", r"\bмиддл\b"}
+
+
+def _is_mostly_non_cyrillic(text: str) -> bool:
+    letters = [ch for ch in text if ch.isalpha()]
+    if len(letters) < 40 or _RF_MENTION_RE.search(text):
+        return False
+    cyrillic = sum(1 for ch in letters if "\u0400" <= ch <= "\u04ff")
+    if cyrillic == 0:
+        return True
+    return len(letters) >= 120 and (cyrillic / len(letters)) < 0.15
 
 
 def _extract_max_salary_rub(text: str) -> int | None:
@@ -55,6 +78,13 @@ def evaluate_vacancy(vacancy: Vacancy, profile: ProfileConfig) -> PrefilterResul
     for pattern in f.scam_hard_block:
         if re.search(pattern, full_text, re.IGNORECASE):
             return PrefilterResult(passed=False, reason=f"scam_hard_block:{pattern}")
+
+    # 2b. Unconditional foreign-region / foreign-language rejection
+    for marker in _FOREIGN_ONLY_MARKERS:
+        if marker in full_text:
+            return PrefilterResult(passed=False, reason=f"foreign_region:{marker}")
+    if _is_mostly_non_cyrillic(f"{title_l}\n{desc_l}"):
+        return PrefilterResult(passed=False, reason="foreign_language")
 
     # 3. Exclude clearly unrelated roles in title (and explicit sales/marketing markers anywhere)
     for ex_role in f.exclude_roles:

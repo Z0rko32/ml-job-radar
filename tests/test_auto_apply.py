@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
+from job_radar.applier.habr_playwright import detect_habr_page_state
 from job_radar.applier.hh_playwright import detect_hh_page_state
 from job_radar.config import load_profile, load_settings
 from job_radar.models import ApplyOutcome, ScoredVacancy, Vacancy
@@ -142,3 +143,10 @@ async def test_answer_hh_question_radio_and_text(tmp_path):
     ) as client:
         ans = await answer_hh_question("Расскажите о себе", [], v, profile, settings, client)
         assert "ДГТУ" in ans
+
+
+def test_detect_habr_page_state():
+    assert detect_habr_page_state("<div>Откликнуться</div>", "https://career.habr.com/vacancies/123") == "ready"
+    assert detect_habr_page_state("<div>Вы уже откликнулись</div>", "https://career.habr.com/vacancies/123") == "already_applied"
+    assert detect_habr_page_state("<html></html>", "https://account.habr.com/login") == "captcha_or_auth"
+    assert detect_habr_page_state("<html></html>", "https://example.org/apply") == "external_apply"

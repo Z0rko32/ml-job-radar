@@ -21,6 +21,7 @@ uv run python -m job_radar.main
 - **В терминале:**
   - `uv run python -m job_radar.main --check-sources` — проверка HH + Habr + TG-каналов без запуска бота.
   - `uv run python -m job_radar.main --login-hh` — один раз войти в свой аккаунт HH.ru (для безопасного автоотклика через локальный профиль Edge/Chromium).
+  - `uv run python -m job_radar.main --login-habr` — один раз войти в Habr Career (использует тот же локальный профиль Edge/Chromium).
 - **Настройка резюме, запросов и каналов:** [config/profile.yaml](config/profile.yaml).
 
 ### Включение автоотклика на HH и трекера ответов (по желанию)

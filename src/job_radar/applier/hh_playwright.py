@@ -246,7 +246,32 @@ async def apply_hh_vacancy(
                     # Some simple HH vacancies submit immediately on first click without popup
                     final_state = detect_hh_page_state(await page.content(), page.url)
                     if final_state == "already_applied":
-                        return ApplyOutcome(status="applied", reason="Отклик отправлен в 1 клик")
+                        # Try to attach cover letter right after 1-click apply
+                        letter_attached = False
+                        if cover_letter:
+                            try:
+                                post_toggle = page.locator('[data-qa="vacancy-response-letter-toggle"]').first
+                                if await post_toggle.count() > 0 and await post_toggle.is_visible():
+                                    await post_toggle.click()
+                                    await page.wait_for_timeout(400)
+                                post_box = page.locator(
+                                    'textarea[data-qa="vacancy-response-popup-form-letter-input"], '
+                                    'textarea[name="letter"]'
+                                ).first
+                                if await post_box.count() > 0 and await post_box.is_visible():
+                                    await post_box.fill(cover_letter[:1800])
+                                    post_submit = page.locator(
+                                        'button[data-qa="vacancy-response-letter-submit"], '
+                                        'button[data-qa="vacancy-response-submit-popup"]'
+                                    ).first
+                                    if await post_submit.count() > 0 and await post_submit.is_visible():
+                                        await post_submit.click()
+                                        await page.wait_for_timeout(800)
+                                        letter_attached = True
+                            except Exception as exc:
+                                logger.debug("Post-apply HH cover letter skipped: %r", exc)
+                        note = "с письмом" if letter_attached else "без поля письма"
+                        return ApplyOutcome(status="applied", reason=f"Отклик отправлен в 1 клик ({note})")
                     return ApplyOutcome(status="needs_manual", reason="Нестандартная форма отклика HH")
 
                 q_note = f" (ответил на {q_answered} вопр.)" if q_answered else ""
