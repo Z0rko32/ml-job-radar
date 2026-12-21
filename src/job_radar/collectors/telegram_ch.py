@@ -19,6 +19,16 @@ _HH_VACANCY_RE = re.compile(
     r"https?://(?:[a-z0-9-]+\.)?hh\.ru/vacancy/(\d+)",
     re.IGNORECASE,
 )
+_HH_SHORTLINK_RE = re.compile(
+    r"https?://my\.hh\.ru/b/[a-zA-Z0-9_-]+",
+    re.IGNORECASE,
+)
+_BOT_SKIP_PHRASES = (
+    "вам пришел отказ",
+    "вам пришло приглашение",
+    "ваше резюме",
+    "отклик просмотрен",
+)
 _HABR_VACANCY_RE = re.compile(
     r"https?://career\.habr\.com/vacancies/(\d+)",
     re.IGNORECASE,
@@ -112,6 +122,16 @@ def extract_hh_url(text: str, links: list[str] | None = None) -> str:
     return ""
 
 
+async def resolve_hh_shortlink(url: str, client: httpx.AsyncClient) -> str:
+    try:
+        resp = await client.get(url, follow_redirects=False, timeout=10.0)
+        loc = resp.headers.get("location") or ""
+        return extract_hh_url(loc)
+    except Exception as exc:
+        logger.debug("Failed resolving HH shortlink %s: %s", url, exc)
+        return ""
+
+
 def extract_habr_url(text: str, links: list[str] | None = None) -> str:
     for candidate in [*(links or []), text or ""]:
         m = _HABR_VACANCY_RE.search(candidate)
@@ -191,6 +211,7 @@ def _extract_title_from_post(text: str) -> str:
         if all(tok.startswith("#") for tok in raw.split()):
             continue
         cleaned = re.sub(r"^[\W_]+", "", raw).strip()
+        cleaned = re.sub(r"^рекомендуем\s+вам\s*:\s*", "", cleaned, flags=re.IGNORECASE).strip()
         low = cleaned.lower()
         if len(cleaned) < 5:
             continue
@@ -342,8 +363,19 @@ async def collect_telegram(
                     if not msg.id or not (msg.message or "").strip():
                         continue
                     text = msg.message.strip()
+                    entity_urls = [
+                        str(getattr(e, "url"))
+                        for e in (getattr(msg, "entities", None) or [])
+                        if getattr(e, "url", None)
+                    ]
+                    external_links = [
+                        u for u in entity_urls if "t.me/" not in u.lower() and u not in text
+                    ]
+                    full_desc = text
+                    if external_links:
+                        full_desc = f"{text}\n\nСсылки:\n" + "\n".join(dict.fromkeys(external_links))
                     title = _extract_title_from_post(text)
-                    contact = extract_tg_contact(text, channel=channel)
+                    contact = extract_tg_contact(text, links=entity_urls, channel=channel)
                     post_url = f"https://t.me/{channel}/{msg.id}"
                     collected.append(
                         Vacancy(
@@ -352,7 +384,7 @@ async def collect_telegram(
                             title=title,
                             company="",
                             url=post_url,
-                            description=text,
+                            description=full_desc,
                             contact=contact,
                             published_at=msg.date.isoformat() if msg.date else "",
                         )
@@ -378,59 +410,79 @@ async def collect_telegram(
             except Exception as exc:
                 logger.warning("Failed listing TG dialogs for bots: %s", exc)
 
-            for bot_label, entity in matched_dialogs:
-                cursor_key = f"bot:{bot_label}"
-                last_id = db.get_channel_cursor(cursor_key)
-                max_seen = last_id
-                try:
-                    async for msg in client.iter_messages(
-                        entity, min_id=last_id, limit=limit_per_channel
-                    ):
-                        if not msg.id:
-                            continue
-                        if msg.id > max_seen:
-                            max_seen = msg.id
-                        text = (msg.message or "").strip()
-                        btn_urls: list[str] = []
-                        markup = getattr(msg, "reply_markup", None)
-                        for row in getattr(markup, "rows", None) or []:
-                            for btn in getattr(row, "buttons", None) or []:
-                                burl = getattr(btn, "url", None)
-                                if burl:
-                                    btn_urls.append(str(burl))
-                        all_urls = extract_urls_from_telethon_message(text, btn_urls)
-                        hh_url = extract_hh_url(text, all_urls)
-                        habr_url = extract_habr_url(text, all_urls)
-                        if hh_url:
-                            vac_id = _HH_VACANCY_RE.search(hh_url).group(1)  # type: ignore[union-attr]
-                            collected.append(
-                                Vacancy(
-                                    source="hh",
-                                    external_id=f"hh:{vac_id}",
-                                    title=_extract_title_from_post(text),
-                                    company="",
-                                    url=hh_url,
-                                    description=text,
-                                    published_at=msg.date.isoformat() if msg.date else "",
-                                )
+            async with httpx.AsyncClient(headers=_BROWSER_HEADERS, timeout=10.0) as http_client:
+                for bot_label, entity in matched_dialogs:
+                    cursor_key = f"bot:{bot_label}"
+                    last_id = db.get_channel_cursor(cursor_key)
+                    max_seen = last_id
+                    try:
+                        async for msg in client.iter_messages(
+                            entity, min_id=last_id, limit=limit_per_channel
+                        ):
+                            if not msg.id:
+                                continue
+                            if msg.id > max_seen:
+                                max_seen = msg.id
+                            text = (msg.message or "").strip()
+                            if any(p in text.lower() for p in _BOT_SKIP_PHRASES):
+                                continue
+                            entity_urls = [
+                                str(getattr(e, "url"))
+                                for e in (getattr(msg, "entities", None) or [])
+                                if getattr(e, "url", None)
+                            ]
+                            btn_urls: list[str] = []
+                            markup = getattr(msg, "reply_markup", None)
+                            for row in getattr(markup, "rows", None) or []:
+                                for btn in getattr(row, "buttons", None) or []:
+                                    burl = getattr(btn, "url", None)
+                                    if burl:
+                                        btn_urls.append(str(burl))
+                            all_urls = extract_urls_from_telethon_message(
+                                text, [*entity_urls, *btn_urls]
                             )
-                        elif habr_url:
-                            vac_id = _HABR_VACANCY_RE.search(habr_url).group(1)  # type: ignore[union-attr]
-                            collected.append(
-                                Vacancy(
-                                    source="habr",
-                                    external_id=f"habr:{vac_id}",
-                                    title=_extract_title_from_post(text),
-                                    company="",
-                                    url=habr_url,
-                                    description=text,
-                                    published_at=msg.date.isoformat() if msg.date else "",
+                            hh_url = extract_hh_url(text, all_urls)
+                            if not hh_url:
+                                for candidate in all_urls:
+                                    m_short = _HH_SHORTLINK_RE.search(candidate)
+                                    if m_short:
+                                        resolved = await resolve_hh_shortlink(
+                                            m_short.group(0), http_client
+                                        )
+                                        if resolved:
+                                            hh_url = resolved
+                                            break
+                            habr_url = extract_habr_url(text, all_urls)
+                            if hh_url:
+                                vac_id = _HH_VACANCY_RE.search(hh_url).group(1)  # type: ignore[union-attr]
+                                collected.append(
+                                    Vacancy(
+                                        source="hh",
+                                        external_id=f"hh:{vac_id}",
+                                        title=_extract_title_from_post(text),
+                                        company="",
+                                        url=hh_url,
+                                        description=text,
+                                        published_at=msg.date.isoformat() if msg.date else "",
+                                    )
                                 )
-                            )
-                    if max_seen > last_id:
-                        db.set_channel_cursor(cursor_key, max_seen)
-                except Exception as exc:
-                    logger.warning("Failed reading TG bot '%s': %s", bot_label, exc)
+                            elif habr_url:
+                                vac_id = _HABR_VACANCY_RE.search(habr_url).group(1)  # type: ignore[union-attr]
+                                collected.append(
+                                    Vacancy(
+                                        source="habr",
+                                        external_id=f"habr:{vac_id}",
+                                        title=_extract_title_from_post(text),
+                                        company="",
+                                        url=habr_url,
+                                        description=text,
+                                        published_at=msg.date.isoformat() if msg.date else "",
+                                    )
+                                )
+                        if max_seen > last_id:
+                            db.set_channel_cursor(cursor_key, max_seen)
+                    except Exception as exc:
+                        logger.warning("Failed reading TG bot '%s': %s", bot_label, exc)
     finally:
         await client.disconnect()
 

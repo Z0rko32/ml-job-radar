@@ -333,3 +333,24 @@ async def test_runner_routes_tg_hh_email_and_dm_with_limits(tmp_path: Path) -> N
     assert stats.auto_applied == 3
     assert db.count_tg_dm_today() == 1
     assert db.count_auto_applied_today() == 3
+
+
+@pytest.mark.asyncio
+async def test_resolve_hh_shortlink_and_recommend_title() -> None:
+    from job_radar.collectors.telegram_ch import _extract_title_from_post, resolve_hh_shortlink
+
+    class FakeResp:
+        headers = {
+            "location": "https://hh.ru/vacancy/140459171?utm_source=hh-chatbot&utm_medium=chatbot_tg"
+        }
+
+    class FakeClient:
+        async def get(self, url: str, **_kwargs):
+            return FakeResp()
+
+    resolved = await resolve_hh_shortlink("https://my.hh.ru/b/1v24hev", FakeClient())  # type: ignore[arg-type]
+    assert resolved == "https://hh.ru/vacancy/140459171"
+    assert (
+        _extract_title_from_post("Рекомендуем вам: Junior ML Engineer, Яндекс")
+        == "Junior ML Engineer, Яндекс"
+    )
