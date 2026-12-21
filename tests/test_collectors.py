@@ -204,3 +204,28 @@ async def test_collect_hh_includes_bigtech_employers(monkeypatch):
     assert len(items) == 1
     assert items[0].company == "[BigTech] Яндекс"
     assert items[0].external_id == "999888"
+
+
+def test_parse_hh_vacancy_meta_title_company_and_archived():
+    from job_radar.collectors.hh import parse_hh_vacancy_meta
+
+    html = """
+    <html><body>
+      <h1 data-qa="vacancy-title">Junior ML Engineer</h1>
+      <a data-qa="vacancy-company-name">ТехЛаб</a>
+      <div data-qa="vacancy-description">Python, PyTorch, удалённо</div>
+    </body></html>
+    """
+    meta = parse_hh_vacancy_meta(html)
+    assert meta["title"] == "Junior ML Engineer"
+    assert meta["company"] == "ТехЛаб"
+    assert meta["archived"] is False
+    assert "PyTorch" in str(meta["description"])
+
+    archived_html = """
+    <html><body>
+      <div data-qa="vacancy-archived-notification">Вакансия в архиве</div>
+      <h1 data-qa="vacancy-title">Old Job</h1>
+    </body></html>
+    """
+    assert parse_hh_vacancy_meta(archived_html)["archived"] is True

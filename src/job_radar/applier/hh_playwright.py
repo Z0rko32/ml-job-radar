@@ -97,61 +97,118 @@ async def _fill_hh_screening_questions(
     vacancy: Vacancy,
     profile: ProfileConfig | None,
     settings: Settings,
-) -> tuple[bool, int]:
+) -> tuple[bool, int, str]:
     """Answer employer screening questions on HH response form via local LLM.
 
-    Returns (ok, answered_count). Returns (False, 0) if file upload / unanswerable test detected.
+    Supports up to 20 questions, radio/checkbox, <select>, text/email/tel/number/url inputs,
+    and automatically attaches `settings.resume_pdf_path` to visible file inputs while
+    ignoring hidden file inputs.
+
+    Returns (ok, answered_count, fail_reason).
     """
-    if await page.locator('input[type="file"]').count() > 0:
-        return False, 0
+    answered = 0
+
+    file_inputs = page.locator('input[type="file"]')
+    file_count = await file_inputs.count()
+    for fi in range(file_count):
+        f_el = file_inputs.nth(fi)
+        try:
+            if not await f_el.is_visible():
+                continue
+        except Exception:
+            continue
+        pdf_path = settings.resume_pdf_path
+        if not pdf_path or not pdf_path.exists():
+            return False, answered, "Форма требует загрузку файла, но PDF-резюме не найдено"
+        try:
+            await f_el.set_input_files(str(pdf_path))
+            answered += 1
+        except Exception as exc:
+            return False, answered, f"Не удалось прикрепить PDF-резюме: {exc}"
 
     blocks = page.locator('[data-qa="task-body"]')
     count = await blocks.count()
     if count == 0:
-        return True, 0
-    if profile is None or count > 10:
-        return False, 0
+        return True, answered, ""
+    if profile is None:
+        return False, answered, "Не передан профиль кандидата для ответов на вопросы"
+    if count > 20:
+        return False, answered, f"Слишком большая анкета ({count} вопросов, лимит 20)"
 
-    answered = 0
+    text_selector = (
+        'textarea, input[type="text"], input[type="email"], input[type="tel"], '
+        'input[type="number"], input[type="url"], input:not([type])'
+    )
     async with httpx.AsyncClient(timeout=settings.llm_timeout_seconds) as client:
         for i in range(count):
             block = blocks.nth(i)
             q_text = (await block.inner_text()).strip()
             radios = block.locator('input[type="radio"]')
             checkboxes = block.locator('input[type="checkbox"]')
-            textareas = block.locator('textarea, input[type="text"]')
+            selects = block.locator("select")
+            text_inputs = block.locator(text_selector)
 
             if await radios.count() > 0:
                 labels = block.locator("label")
                 opt_count = await labels.count()
+                r_count = await radios.count()
                 options = [
                     (await labels.nth(j).inner_text()).strip()
                     for j in range(opt_count)
                 ]
+                if not options:
+                    options = [f"Вариант {j + 1}" for j in range(r_count)]
                 choice = await answer_hh_question(q_text, options, vacancy, profile, settings, client)
-                if not isinstance(choice, int) or choice >= await radios.count():
-                    return False, answered
-                await labels.nth(choice).click()
+                if not isinstance(choice, int) or choice < 0 or choice >= r_count:
+                    return False, answered, f"Не удалось выбрать radio-вариант на вопрос #{i + 1}"
+                try:
+                    if choice < opt_count:
+                        await labels.nth(choice).click()
+                    else:
+                        await radios.nth(choice).check(force=True)
+                except Exception:
+                    await radios.nth(choice).check(force=True)
                 answered += 1
-            elif await textareas.count() > 0:
+            elif await selects.count() > 0:
+                sel = selects.first
+                opt_els = sel.locator("option")
+                opt_count = await opt_els.count()
+                options = [(await opt_els.nth(j).inner_text()).strip() for j in range(opt_count)]
+                if opt_count == 0:
+                    return False, answered, f"Пустой <select> на вопрос #{i + 1}"
+                choice = await answer_hh_question(q_text, options, vacancy, profile, settings, client)
+                if not isinstance(choice, int) or choice < 0 or choice >= opt_count:
+                    return False, answered, f"Не удалось выбрать пункт <select> на вопрос #{i + 1}"
+                await sel.select_option(index=choice)
+                answered += 1
+            elif await text_inputs.count() > 0:
                 ans = await answer_hh_question(q_text, [], vacancy, profile, settings, client)
                 if not isinstance(ans, str) or not ans:
-                    return False, answered
-                await textareas.first.fill(ans)
+                    return False, answered, f"LLM не смогла ответить на текстовый вопрос #{i + 1}"
+                await text_inputs.first.fill(ans)
                 answered += 1
             elif await checkboxes.count() > 0:
                 labels = block.locator("label")
                 opt_count = await labels.count()
+                c_count = await checkboxes.count()
                 options = [(await labels.nth(j).inner_text()).strip() for j in range(opt_count)]
+                if not options:
+                    options = [f"Вариант {j + 1}" for j in range(c_count)]
                 choice = await answer_hh_question(q_text, options, vacancy, profile, settings, client)
-                if not isinstance(choice, int) or choice >= opt_count:
-                    return False, answered
-                await labels.nth(choice).click()
+                if not isinstance(choice, int) or choice < 0 or choice >= c_count:
+                    return False, answered, f"Не удалось выбрать checkbox на вопрос #{i + 1}"
+                try:
+                    if choice < opt_count:
+                        await labels.nth(choice).click()
+                    else:
+                        await checkboxes.nth(choice).check(force=True)
+                except Exception:
+                    await checkboxes.nth(choice).check(force=True)
                 answered += 1
             else:
-                return False, answered
+                return False, answered, f"Неизвестный тип поля на вопрос #{i + 1}"
 
-    return True, answered
+    return True, answered, ""
 
 
 async def apply_hh_vacancy(
@@ -222,11 +279,14 @@ async def apply_hh_vacancy(
                     return ApplyOutcome(status="needs_manual", reason="Редирект на внешний сайт компании")
 
                 # Automatically answer employer screening questions via local LLM when possible
-                q_ok, q_answered = await _fill_hh_screening_questions(page, vacancy, profile, settings)
+                q_ok, q_answered, q_fail_reason = await _fill_hh_screening_questions(
+                    page, vacancy, profile, settings
+                )
                 if not q_ok:
                     return ApplyOutcome(
                         status="needs_manual",
-                        reason="Сложный тест/загрузка файла или не удалось ответить на вопросы формы",
+                        reason=q_fail_reason
+                        or "Сложный тест/загрузка файла или не удалось ответить на вопросы формы",
                     )
 
                 # Check if cover letter popup is open

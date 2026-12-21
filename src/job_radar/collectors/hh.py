@@ -173,6 +173,21 @@ def parse_hh_vacancy_detail(html: str) -> str:
     return "\n\n".join(parts)
 
 
+def parse_hh_vacancy_meta(html: str) -> dict[str, object]:
+    """Parse real title, company, archive flag, and full description from an HH vacancy page."""
+    soup = BeautifulSoup(html or "", "html.parser")
+    title_el = soup.select_one('[data-qa="vacancy-title"], h1')
+    company_el = soup.select_one('[data-qa="vacancy-company-name"]')
+    archived_el = soup.select_one('[data-qa="vacancy-archived-notification"]')
+    archived = archived_el is not None or "вакансия в архиве" in (html or "").lower()
+    return {
+        "title": title_el.get_text(" ", strip=True) if title_el else "",
+        "company": company_el.get_text(" ", strip=True) if company_el else "",
+        "archived": archived,
+        "description": parse_hh_vacancy_detail(html),
+    }
+
+
 async def fetch_hh_vacancy_detail(url: str, client: httpx.AsyncClient) -> str:
     if not url or "hh.ru/vacancy/" not in url:
         return ""
@@ -183,6 +198,18 @@ async def fetch_hh_vacancy_detail(url: str, client: httpx.AsyncClient) -> str:
     except Exception as exc:
         logger.warning("Failed fetching HH detail %s: %s", url, exc)
         return ""
+
+
+async def fetch_hh_vacancy_meta(url: str, client: httpx.AsyncClient) -> dict[str, object]:
+    if not url or "hh.ru/vacancy/" not in url:
+        return {}
+    try:
+        resp = await client.get(url, headers=_BROWSER_HEADERS, follow_redirects=True)
+        resp.raise_for_status()
+        return parse_hh_vacancy_meta(resp.text)
+    except Exception as exc:
+        logger.warning("Failed fetching HH meta %s: %s", url, exc)
+        return {}
 
 
 async def collect_hh(profile: ProfileConfig, client: httpx.AsyncClient) -> list[Vacancy]:

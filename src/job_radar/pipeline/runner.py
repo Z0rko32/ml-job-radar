@@ -12,7 +12,7 @@ from job_radar.applier.habr_playwright import apply_habr_vacancy
 from job_radar.applier.hh_playwright import apply_hh_vacancy
 from job_radar.applier.telegram_dm import apply_telegram_dm
 from job_radar.collectors.habr import collect_habr
-from job_radar.collectors.hh import collect_hh, fetch_hh_vacancy_detail
+from job_radar.collectors.hh import collect_hh, fetch_hh_vacancy_meta
 from job_radar.collectors.telegram_ch import collect_telegram, extract_apply_target
 from job_radar.config import ProfileConfig, Settings
 from job_radar.models import ApplyOutcome, RunStats, ScoredVacancy, Vacancy
@@ -126,11 +126,27 @@ async def run_scan_cycle(
                 # Leave unsaved so the next scan cycle picks it up cleanly
                 continue
 
-            # Enrich HH vacancies with full page description & skills before final filter + LLM
+            # Enrich HH vacancies with real title, company, archive flag & full description
             if vacancy.source == "hh" and vacancy.url:
-                full_detail = await fetch_hh_vacancy_detail(vacancy.url, client)
-                if full_detail:
-                    vacancy.description = full_detail
+                meta = await fetch_hh_vacancy_meta(vacancy.url, client)
+                if meta:
+                    if meta.get("archived"):
+                        rejected = ScoredVacancy(
+                            vacancy=vacancy,
+                            score=0,
+                            summary=["Отсеяна: вакансия на HH уже в архиве"],
+                            cover_letter="",
+                            scam_flags=pf.scam_flags,
+                            llm_used=False,
+                        )
+                        db.save_vacancy(rejected, status="rejected")
+                        continue
+                    if meta.get("title"):
+                        vacancy.title = str(meta["title"])
+                    if meta.get("company") and not vacancy.company:
+                        vacancy.company = str(meta["company"])
+                    if meta.get("description"):
+                        vacancy.description = str(meta["description"])
                     pf = evaluate_vacancy(vacancy, profile)
                     if not pf.passed:
                         rejected = ScoredVacancy(

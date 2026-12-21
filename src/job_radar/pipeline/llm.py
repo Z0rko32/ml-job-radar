@@ -158,6 +158,7 @@ _QUESTION_SYSTEM_PROMPT = """Ты помогаешь кандидату (Рад�
 - Отвечай строго от первого лица, кратко (1-3 предложения), вежливо, без канцелярита.
 - НЕ выдумывай коммерческий опыт и технологии, которых нет в резюме. Проектный опыт в ДГТУ и пет-проекты (sat-change-monitor U-Net/MLflow/DVC, logivoice_ai Faster-Whisper+FAISS RAG+Ollama+FastAPI, dota2-match-predictor, SQL, Docker) упоминай уверенно.
 - Если спрашивают про зарплатные ожидания — отвечай гибко: «Ориентируюсь на вилку компании для стажёра/джуна, готов обсудить на собеседовании».
+- Если спрашивают ФИО, город, контакты, Telegram, email или GitHub — отвечай коротко и точно по данным кандидата.
 - Если переданы варианты ответа (options), верни строго JSON: {"choice_index": <индекс 0..N-1>}.
 - Если это открытый текстовый вопрос, верни строго JSON: {"answer": "<текст ответа>"}.
 """
@@ -181,7 +182,19 @@ async def answer_hh_question(
         opts_lines = "\n".join(f"{idx}: {opt}" for idx, opt in enumerate(options))
         opts_block = f"\nВАРИАНТЫ ОТВЕТА (выбери лучший индекс):\n{opts_lines}"
 
+    contact_parts = [f"ФИО: {profile.candidate.name}"]
+    if profile.candidate.city:
+        contact_parts.append(f"Город: {profile.candidate.city}")
+    if profile.candidate.telegram:
+        contact_parts.append(f"Telegram: {profile.candidate.telegram}")
+    if profile.candidate.github:
+        contact_parts.append(f"GitHub: {profile.candidate.github}")
+    if settings.imap_user:
+        contact_parts.append(f"Email: {settings.imap_user}")
+    contacts_line = " | ".join(contact_parts)
+
     user_prompt = (
+        f"КОНТАКТЫ КАНДИДАТА: {contacts_line}\n"
         f"РЕЗЮМЕ:\n{profile.candidate.resume_text}\n\n"
         f"ВАКАНСИЯ: {vacancy.title} ({vacancy.company})\n"
         f"ВОПРОС РАБОТОДАТЕЛЯ:\n{q_clean}{opts_block}"

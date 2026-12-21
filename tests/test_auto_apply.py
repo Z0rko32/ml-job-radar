@@ -73,7 +73,7 @@ async def test_runner_auto_apply_respects_score_limit_and_captcha_stop(tmp_path,
     monkeypatch.setattr("job_radar.pipeline.runner.collect_hh", AsyncMock(return_value=[v1, v2, v3]))
     monkeypatch.setattr("job_radar.pipeline.runner.collect_habr", AsyncMock(return_value=[]))
     monkeypatch.setattr("job_radar.pipeline.runner.collect_telegram", AsyncMock(return_value=[]))
-    monkeypatch.setattr("job_radar.pipeline.runner.fetch_hh_vacancy_detail", AsyncMock(return_value=""))
+    monkeypatch.setattr("job_radar.pipeline.runner.fetch_hh_vacancy_meta", AsyncMock(return_value={}))
 
     async def fake_score(v, p, s, flags, client):
         return ScoredVacancy(
@@ -150,3 +150,58 @@ def test_detect_habr_page_state():
     assert detect_habr_page_state("<div>Вы уже откликнулись</div>", "https://career.habr.com/vacancies/123") == "already_applied"
     assert detect_habr_page_state("<html></html>", "https://account.habr.com/login") == "captcha_or_auth"
     assert detect_habr_page_state("<html></html>", "https://example.org/apply") == "external_apply"
+
+
+@pytest.mark.asyncio
+async def test_fill_hh_screening_questions_hidden_and_visible_file(tmp_path):
+    from unittest.mock import AsyncMock
+    from job_radar.applier.hh_playwright import _fill_hh_screening_questions
+    from job_radar.config import Settings
+
+    pdf = tmp_path / "resume.pdf"
+    pdf.write_bytes(b"%PDF-1.4")
+    settings = Settings(_env_file=None, resume_pdf_path=pdf)
+    profile = load_profile(Path("config/profile.yaml"))
+    v = Vacancy(source="hh", external_id="300", title="Junior ML", url="https://hh.ru/vacancy/300")
+
+    class FakeLocator:
+        def __init__(self, count_val=0, visible=False):
+            self._count = count_val
+            self._visible = visible
+            self.set_input_files = AsyncMock()
+
+        async def count(self):
+            return self._count
+
+        def nth(self, _idx):
+            return self
+
+        async def is_visible(self):
+            return self._visible
+
+    # 1) Hidden file input must NOT block application
+    class FakePageHidden:
+        def locator(self, selector: str):
+            if selector == 'input[type="file"]':
+                return FakeLocator(count_val=1, visible=False)
+            return FakeLocator(count_val=0)
+
+    ok, answered, reason = await _fill_hh_screening_questions(FakePageHidden(), v, profile, settings)
+    assert ok is True
+    assert answered == 0
+    assert reason == ""
+
+    # 2) Visible file input must attach PDF resume
+    vis_file = FakeLocator(count_val=1, visible=True)
+
+    class FakePageVisible:
+        def locator(self, selector: str):
+            if selector == 'input[type="file"]':
+                return vis_file
+            return FakeLocator(count_val=0)
+
+    ok2, answered2, reason2 = await _fill_hh_screening_questions(FakePageVisible(), v, profile, settings)
+    assert ok2 is True
+    assert answered2 == 1
+    assert reason2 == ""
+    vis_file.set_input_files.assert_awaited_once_with(str(pdf))

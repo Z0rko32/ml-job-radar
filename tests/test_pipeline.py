@@ -124,8 +124,8 @@ async def test_run_scan_cycle_isolates_errors_dedups_and_notifies(profile, tmp_p
         AsyncMock(return_value=[]),
     )
     monkeypatch.setattr(
-        "job_radar.pipeline.runner.fetch_hh_vacancy_detail",
-        AsyncMock(return_value=""),
+        "job_radar.pipeline.runner.fetch_hh_vacancy_meta",
+        AsyncMock(return_value={}),
     )
 
     async def fake_score(v, p, s, flags, client):
