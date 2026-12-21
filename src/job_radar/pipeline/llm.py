@@ -107,6 +107,8 @@ async def score_vacancy(
         "model": settings.llm_model,
         "temperature": 0.2,
         "response_format": {"type": "json_object"},
+        "think": False,
+        "reasoning_effort": "none",
         "messages": [
             {"role": "system", "content": _SYSTEM_PROMPT},
             {"role": "user", "content": user_prompt},
@@ -247,6 +249,8 @@ async def answer_hh_question(
         "model": settings.llm_model,
         "temperature": 0.1,
         "response_format": {"type": "json_object"},
+        "think": False,
+        "reasoning_effort": "none",
         "messages": [
             {"role": "system", "content": _QUESTION_SYSTEM_PROMPT},
             {"role": "user", "content": user_prompt},
