@@ -205,3 +205,23 @@ async def test_fill_hh_screening_questions_hidden_and_visible_file(tmp_path):
     assert answered2 == 1
     assert reason2 == ""
     vis_file.set_input_files.assert_awaited_once_with(str(pdf))
+
+
+def test_deterministic_personal_answers_no_typos():
+    from job_radar.config import Settings
+    from job_radar.pipeline.llm import _deterministic_personal_answer
+
+    profile = load_profile(Path("config/profile.yaml"))
+    settings = Settings(
+        _env_file=None,
+        imap_user="radion.knish@yandex.ru",
+        candidate_phone="+7 928 112-40-91",
+    )
+    assert _deterministic_personal_answer("Ваше ФИО", profile, settings) == "Радион Кныш"
+    assert _deterministic_personal_answer("Как вас зовут?", profile, settings) == "Радион Кныш"
+    assert _deterministic_personal_answer("Ссылка на ваш GitHub", profile, settings) == "https://github.com/Z0rko32"
+    assert _deterministic_personal_answer("Ваш ник в Telegram", profile, settings) == "@Zorko32"
+    assert _deterministic_personal_answer("Электронная почта (email)", profile, settings) == "radion.knish@yandex.ru"
+    assert _deterministic_personal_answer("Номер телефона для связи", profile, settings) == "+7 928 112-40-91"
+    # Multi-field question should fall back to LLM with exact contacts in prompt
+    assert _deterministic_personal_answer("Укажите ФИО, email и Telegram", profile, settings) is None

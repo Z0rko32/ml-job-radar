@@ -155,6 +155,7 @@ async def score_vacancy(
 
 _QUESTION_SYSTEM_PROMPT = """Ты помогаешь кандидату (Радион, 20 лет, студент 4 курса ДГТУ «Машинное обучение и ИИ», Ростов-на-Дону, готов удалённо или в Ростове) отвечать на вопросы в форме отклика HeadHunter.
 Правила:
+- Имя кандидата пишется строго через «А» — Радион (никогда не «Родион»!).
 - Отвечай строго от первого лица, кратко (1-3 предложения), вежливо, без канцелярита.
 - НЕ выдумывай коммерческий опыт и технологии, которых нет в резюме. Проектный опыт в ДГТУ и пет-проекты (sat-change-monitor U-Net/MLflow/DVC, logivoice_ai Faster-Whisper+FAISS RAG+Ollama+FastAPI, dota2-match-predictor, SQL, Docker) упоминай уверенно.
 - Если спрашивают про зарплатные ожидания — отвечай гибко: «Ориентируюсь на вилку компании для стажёра/джуна, готов обсудить на собеседовании».
@@ -162,6 +163,37 @@ _QUESTION_SYSTEM_PROMPT = """Ты помогаешь кандидату (Рад�
 - Если переданы варианты ответа (options), верни строго JSON: {"choice_index": <индекс 0..N-1>}.
 - Если это открытый текстовый вопрос, верни строго JSON: {"answer": "<текст ответа>"}.
 """
+
+
+def _deterministic_personal_answer(
+    question_text: str,
+    profile: ProfileConfig,
+    settings: Settings,
+) -> str | None:
+    """Return exact typo-free contact/name values for simple single-field questions."""
+    q = (question_text or "").strip().lower()
+    if not q or len(q) > 120:
+        return None
+    hits: list[str] = []
+    if any(k in q for k in ("github", "гитхаб", "репозитор")):
+        if profile.candidate.github:
+            hits.append(profile.candidate.github)
+    if any(k in q for k in ("telegram", "телеграм", "тг", " tg")):
+        if profile.candidate.telegram:
+            hits.append(profile.candidate.telegram)
+    if any(k in q for k in ("e-mail", "email", "почт")):
+        if settings.imap_user:
+            hits.append(settings.imap_user)
+    if any(k in q for k in ("телефон", "номер", "phone")):
+        if settings.candidate_phone:
+            hits.append(settings.candidate_phone)
+    if any(k in q for k in ("фио", "фамилия и имя", "как вас зовут", "ваше имя")):
+        if profile.candidate.name:
+            hits.append(profile.candidate.name)
+    # Only short-circuit when the question asks for a single exact field
+    if len(hits) == 1:
+        return hits[0]
+    return None
 
 
 async def answer_hh_question(
@@ -172,10 +204,15 @@ async def answer_hh_question(
     settings: Settings,
     client: httpx.AsyncClient,
 ) -> str | int | None:
-    """Use local LLM to answer a single HH employer screening question honestly."""
+    """Use exact rules for personal fields and local LLM for other HH screening questions."""
     q_clean = (question_text or "").strip()
     if not q_clean:
         return None
+
+    if not options:
+        exact = _deterministic_personal_answer(q_clean, profile, settings)
+        if exact:
+            return exact
 
     opts_block = ""
     if options:
@@ -185,6 +222,8 @@ async def answer_hh_question(
     contact_parts = [f"ФИО: {profile.candidate.name}"]
     if profile.candidate.city:
         contact_parts.append(f"Город: {profile.candidate.city}")
+    if settings.candidate_phone:
+        contact_parts.append(f"Телефон: {settings.candidate_phone}")
     if profile.candidate.telegram:
         contact_parts.append(f"Telegram: {profile.candidate.telegram}")
     if profile.candidate.github:

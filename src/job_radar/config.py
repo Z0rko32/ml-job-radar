@@ -85,6 +85,7 @@ class Settings(BaseSettings):
     resume_pdf_path: Path = Path("data/Radion_Knysh_ML_Resume.pdf")
     smtp_host: str = "smtp.yandex.ru"
     smtp_port: int = 465
+    candidate_phone: str = ""
 
     # Safe Telegram DM auto-apply (Telethon)
     tg_dm_enabled: bool = True
