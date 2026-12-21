@@ -33,6 +33,7 @@ class ProfileConfig(BaseModel):
     hh_queries: list[str] = Field(default_factory=list)
     habr_queries: list[str] = Field(default_factory=list)
     telegram_channels: list[str] = Field(default_factory=list)
+    telegram_bots: list[str] = Field(default_factory=list)
     filters: FilterConfig = Field(default_factory=FilterConfig)
 
 
@@ -78,6 +79,18 @@ class Settings(BaseSettings):
     imap_user: str = ""
     imap_password: str = ""
     imap_check_interval_minutes: int = 15
+
+    # Email SMTP auto-apply & PDF resume attachment
+    resume_pdf_path: Path = Path("data/Radion_Knysh_ML_Resume.pdf")
+    smtp_host: str = "smtp.yandex.ru"
+    smtp_port: int = 465
+
+    # Safe Telegram DM auto-apply (Telethon)
+    tg_dm_enabled: bool = True
+    tg_dm_min_score: int = 8
+    tg_dm_daily_limit: int = 5
+    tg_dm_delay_min_sec: int = 180
+    tg_dm_delay_max_sec: int = 300
 
     @field_validator("tg_api_id", "tg_owner_id", mode="before")
     @classmethod

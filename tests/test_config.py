@@ -7,8 +7,9 @@ from job_radar.models import PrefilterResult, RunStats, ScoredVacancy, Vacancy
 def test_load_profile_from_yaml():
     profile = load_profile(Path("config/profile.yaml"))
     assert profile.candidate.name == "Радион Кныш"
-    assert len(profile.telegram_channels) >= 8
+    assert len(profile.telegram_channels) >= 7
     assert "data_science_ml_vakansii" in profile.telegram_channels
+    assert "Работа и вакансии на hh.ru" in profile.telegram_bots
     assert len(profile.hh_queries) >= 3
     assert len(profile.habr_queries) >= 3
     assert len(profile.filters.scam_hard_block) >= 5

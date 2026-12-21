@@ -38,6 +38,12 @@ _FOREIGN_ONLY_MARKERS = (
 )
 _RF_MENTION_RE = re.compile(r"(?:\bрф\b|росси|москв|ростов|спб|₽|\bруб\b)", re.IGNORECASE)
 _MIDDLE_ONLY_PATTERNS = {r"\bmiddle\b", r"\bмидл\b", r"\bмиддл\b"}
+_TG_APPLY_LINK_RE = re.compile(
+    r"(?:hh\.ru/vacancy/\d+|career\.habr\.com/vacancies/\d+|forms\.gle/|docs\.google\.com/forms|"
+    r"huntflow\.|potok\.io|talantix\.|rabota\.ru|superjob\.ru|avito\.ru|"
+    r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})",
+    re.IGNORECASE,
+)
 
 
 def _is_mostly_non_cyrillic(text: str) -> bool:
@@ -136,6 +142,11 @@ def evaluate_vacancy(vacancy: Vacancy, profile: ProfileConfig) -> PrefilterResul
     )
     if has_other_city and not is_remote and not is_allowed_city:
         return PrefilterResult(passed=False, reason="location:other_city_office")
+
+    # 6b. Telegram posts must have a real way to apply (skip articles/news/memes)
+    if vacancy.source.startswith("telegram:") and not vacancy.contact:
+        if not _TG_APPLY_LINK_RE.search(vacancy.description):
+            return PrefilterResult(passed=False, reason="tg_no_apply_contact")
 
     # 7. Anti-scam soft warnings (deterministic only — zero LLM hallucinations)
     scam_flags: list[str] = []

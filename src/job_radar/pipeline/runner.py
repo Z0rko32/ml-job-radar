@@ -7,11 +7,13 @@ from collections.abc import Awaitable, Callable
 
 import httpx
 
+from job_radar.applier.email_smtp import apply_email_vacancy
 from job_radar.applier.habr_playwright import apply_habr_vacancy
 from job_radar.applier.hh_playwright import apply_hh_vacancy
+from job_radar.applier.telegram_dm import apply_telegram_dm
 from job_radar.collectors.habr import collect_habr
 from job_radar.collectors.hh import collect_hh, fetch_hh_vacancy_detail
-from job_radar.collectors.telegram_ch import collect_telegram
+from job_radar.collectors.telegram_ch import collect_telegram, extract_apply_target
 from job_radar.config import ProfileConfig, Settings
 from job_radar.models import ApplyOutcome, RunStats, ScoredVacancy, Vacancy
 from job_radar.pipeline.llm import score_vacancy
@@ -96,8 +98,11 @@ async def run_scan_cycle(
         stats.collected = len(raw_vacancies)
         llm_calls = 0
         apply_attempts_this_run = 0
+        tg_dm_attempts_this_run = 0
         can_auto_apply_hh = auto_apply_allowed
         can_auto_apply_habr = auto_apply_allowed
+        can_auto_apply_email = auto_apply_allowed
+        can_auto_apply_tg_dm = auto_apply_allowed and settings.tg_dm_enabled
 
         for vacancy in raw_vacancies:
             if db.is_duplicate(vacancy):
@@ -158,35 +163,89 @@ async def run_scan_cycle(
                         continue
                 stats.sent += 1
 
-                # Safe HH & Habr auto-apply for high-score, zero-scam-flag vacancies within daily limit
-                source_allowed = (
-                    (vacancy.source == "hh" and can_auto_apply_hh)
-                    or (vacancy.source == "habr" and can_auto_apply_habr)
-                )
+                # Safe routed auto-apply: HH, Habr, Email (SMTP + PDF), and TG DM (Telethon + PDF)
+                if vacancy.source == "hh":
+                    target_kind, target_value = ("hh", vacancy.url)
+                elif vacancy.source == "habr":
+                    target_kind, target_value = ("habr", vacancy.url)
+                elif vacancy.source.startswith("telegram:"):
+                    target_kind, target_value = extract_apply_target(vacancy)
+                else:
+                    target_kind, target_value = ("", "")
+
+                if target_kind == "tg_dm":
+                    source_allowed = can_auto_apply_tg_dm
+                    min_score_needed = settings.tg_dm_min_score
+                    under_kind_limit = db.count_tg_dm_today() < settings.tg_dm_daily_limit
+                elif target_kind == "email":
+                    source_allowed = can_auto_apply_email
+                    min_score_needed = settings.auto_apply_min_score
+                    under_kind_limit = True
+                elif target_kind == "hh":
+                    source_allowed = can_auto_apply_hh
+                    min_score_needed = settings.auto_apply_min_score
+                    under_kind_limit = True
+                elif target_kind == "habr":
+                    source_allowed = can_auto_apply_habr
+                    min_score_needed = settings.auto_apply_min_score
+                    under_kind_limit = True
+                else:
+                    source_allowed = False
+                    min_score_needed = settings.auto_apply_min_score
+                    under_kind_limit = False
+
                 if (
                     source_allowed
+                    and target_value
+                    and under_kind_limit
                     and scored.score is not None
-                    and scored.score >= settings.auto_apply_min_score
+                    and scored.score >= min_score_needed
                     and not scored.scam_flags
                     and db.count_auto_applied_today() < settings.auto_apply_daily_limit
                 ):
-                    if apply_attempts_this_run > 0 and settings.auto_apply_delay_max_sec > 0:
-                        low = max(0, settings.auto_apply_delay_min_sec)
-                        high = max(low, settings.auto_apply_delay_max_sec)
-                        await asyncio.sleep(random.uniform(low, high))
+                    if target_kind == "tg_dm":
+                        if tg_dm_attempts_this_run > 0 and settings.tg_dm_delay_max_sec > 0:
+                            low = max(0, settings.tg_dm_delay_min_sec)
+                            high = max(low, settings.tg_dm_delay_max_sec)
+                            await asyncio.sleep(random.uniform(low, high))
+                        tg_dm_attempts_this_run += 1
+                    else:
+                        if apply_attempts_this_run > 0 and settings.auto_apply_delay_max_sec > 0:
+                            low = max(0, settings.auto_apply_delay_min_sec)
+                            high = max(low, settings.auto_apply_delay_max_sec)
+                            await asyncio.sleep(random.uniform(low, high))
+                        apply_attempts_this_run += 1
 
-                    apply_attempts_this_run += 1
-                    if vacancy.source == "hh":
+                    if target_kind == "hh":
+                        apply_vac = (
+                            vacancy
+                            if vacancy.source == "hh"
+                            else vacancy.model_copy(update={"url": target_value})
+                        )
                         outcome = await apply_hh_vacancy(
-                            vacancy, scored.cover_letter, settings, profile=profile
+                            apply_vac, scored.cover_letter, settings, profile=profile
+                        )
+                    elif target_kind == "habr":
+                        apply_vac = (
+                            vacancy
+                            if vacancy.source == "habr"
+                            else vacancy.model_copy(update={"url": target_value})
+                        )
+                        outcome = await apply_habr_vacancy(
+                            apply_vac, scored.cover_letter, settings
+                        )
+                    elif target_kind == "email":
+                        outcome = await apply_email_vacancy(
+                            vacancy, target_value, scored.cover_letter, settings, profile
                         )
                     else:
-                        outcome = await apply_habr_vacancy(
-                            vacancy, scored.cover_letter, settings
+                        outcome = await apply_telegram_dm(
+                            vacancy, target_value, scored.cover_letter, settings
                         )
 
                     if outcome.status == "applied":
-                        db.mark_applied(vacancy_id, mode="auto", status="waiting_reply")
+                        mode = "auto_tg_dm" if target_kind == "tg_dm" else "auto"
+                        db.mark_applied(vacancy_id, mode=mode, status="waiting_reply")
                         stats.auto_applied += 1
                     elif outcome.status == "already_applied":
                         db.mark_applied(vacancy_id, mode="manual", status="waiting_reply")
@@ -196,10 +255,14 @@ async def run_scan_cycle(
                     elif outcome.status == "captcha_or_auth":
                         db.mark_needs_manual(vacancy_id, outcome.reason)
                         stats.needs_manual += 1
-                        if vacancy.source == "hh":
+                        if target_kind == "hh":
                             can_auto_apply_hh = False
-                        else:
+                        elif target_kind == "habr":
                             can_auto_apply_habr = False
+                        elif target_kind == "email":
+                            can_auto_apply_email = False
+                        else:
+                            can_auto_apply_tg_dm = False
 
                     if on_apply_event is not None:
                         try:

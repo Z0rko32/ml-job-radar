@@ -42,9 +42,11 @@ telegram_channels:
   - "foranalysts"
   - "juniors_rabota_jobs"
   - "it_vakansii_jobs"
-  - "python_jobs"
   - "devops_jobs_feed"
   - "it_jobs_data_science_ml"
+
+telegram_bots:
+  - "Работа и вакансии на hh.ru"
 
 filters:
   include_roles:
@@ -214,6 +216,16 @@ filters:
     - "акция!"
     - "бесплатный вебинар"
     - "ai-контент"
+    - "какие навыки"
+    - "пригодятся в 202"
+    - "подборка статей"
+    - "дайджест"
+    - "читать статью"
+    - "новая статья"
+    - "подкаст"
+    - "вебинар"
+    - "бесплатный курс"
+    - "интенсив"
     - "ищу работу"
     - "в поиске работы"
     - "открыт к предложениям"

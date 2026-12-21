@@ -213,7 +213,20 @@ class JobDatabase:
                 """
                 SELECT COUNT(*) as cnt
                 FROM vacancies
-                WHERE apply_mode = 'auto' AND applied_at LIKE ?
+                WHERE apply_mode IN ('auto', 'auto_tg_dm') AND applied_at LIKE ?
+                """,
+                (f"{today_prefix}%",),
+            ).fetchone()
+            return int(row["cnt"]) if row else 0
+
+    def count_tg_dm_today(self) -> int:
+        today_prefix = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) as cnt
+                FROM vacancies
+                WHERE apply_mode = 'auto_tg_dm' AND applied_at LIKE ?
                 """,
                 (f"{today_prefix}%",),
             ).fetchone()

@@ -15,6 +15,20 @@ logger = logging.getLogger(__name__)
 
 _TG_USERNAME_RE = re.compile(r"(?<!\w)@([a-zA-Z][a-zA-Z0-9_]{3,31})\b")
 _TG_USER_URL_RE = re.compile(r"^https?://t\.me/([a-zA-Z][a-zA-Z0-9_]{3,31})(?:\?.*)?$", re.IGNORECASE)
+_HH_VACANCY_RE = re.compile(
+    r"https?://(?:[a-z0-9-]+\.)?hh\.ru/vacancy/(\d+)",
+    re.IGNORECASE,
+)
+_HABR_VACANCY_RE = re.compile(
+    r"https?://career\.habr\.com/vacancies/(\d+)",
+    re.IGNORECASE,
+)
+_EMAIL_RE = re.compile(
+    r"\b([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})\b",
+)
+_IGNORE_EMAIL_PREFIXES = ("noreply", "no-reply", "donotreply", "do-not-reply", "mailer-daemon", "support", "abuse")
+_IGNORE_EMAIL_FULL = {"info@hh.ru", "career@habr.com"}
+_IGNORE_EMAIL_DOMAINS = {"example.com", "example.org", "sentry.io", "localhost"}
 _IGNORE_USERNAMES = {
     "bot",
     "channel",
@@ -88,6 +102,68 @@ def extract_tg_contact(text: str, links: list[str] | None = None, channel: str =
         if _is_valid_hr_username(uname, channel):
             return f"https://t.me/{uname}"
     return ""
+
+
+def extract_hh_url(text: str, links: list[str] | None = None) -> str:
+    for candidate in [*(links or []), text or ""]:
+        m = _HH_VACANCY_RE.search(candidate)
+        if m:
+            return f"https://hh.ru/vacancy/{m.group(1)}"
+    return ""
+
+
+def extract_habr_url(text: str, links: list[str] | None = None) -> str:
+    for candidate in [*(links or []), text or ""]:
+        m = _HABR_VACANCY_RE.search(candidate)
+        if m:
+            return f"https://career.habr.com/vacancies/{m.group(1)}"
+    return ""
+
+
+def extract_email_contact(text: str) -> str:
+    for raw_email in _EMAIL_RE.findall(text or ""):
+        low = raw_email.lower().strip(".")
+        if low in _IGNORE_EMAIL_FULL:
+            continue
+        local, _, domain = low.partition("@")
+        if not domain or domain in _IGNORE_EMAIL_DOMAINS:
+            continue
+        if any(local == p or local.startswith(f"{p}.") or local.startswith(f"{p}-") for p in _IGNORE_EMAIL_PREFIXES):
+            continue
+        return low
+    return ""
+
+
+def extract_urls_from_telethon_message(text: str, button_urls: list[str] | None = None) -> list[str]:
+    urls: list[str] = []
+    seen: set[str] = set()
+    for candidate in [*(button_urls or []), *re.findall(r"https?://[^\s<>()]+", text or "")]:
+        u = candidate.strip().rstrip(".,;)")
+        if u and u not in seen:
+            seen.add(u)
+            urls.append(u)
+    return urls
+
+
+def extract_apply_target(vacancy: Vacancy) -> tuple[str, str]:
+    """Return (kind, value) with priority: hh -> habr -> email -> tg_dm -> ('', '')."""
+    text = f"{vacancy.title}\n{vacancy.description}\n{vacancy.url}"
+    hh_url = extract_hh_url(text)
+    if hh_url:
+        return ("hh", hh_url)
+    habr_url = extract_habr_url(text)
+    if habr_url:
+        return ("habr", habr_url)
+    email = extract_email_contact(vacancy.description)
+    if email:
+        return ("email", email)
+    channel = vacancy.source.split(":", 1)[1] if vacancy.source.startswith("telegram:") else ""
+    contact = vacancy.contact or extract_tg_contact(vacancy.description, channel=channel)
+    if contact:
+        m = _TG_USER_URL_RE.match(contact.strip())
+        if m and _is_valid_hr_username(m.group(1), channel):
+            return ("tg_dm", m.group(1))
+    return ("", "")
 
 
 def _parse_telethon_proxy(proxy_url: str) -> tuple | None:
@@ -283,6 +359,78 @@ async def collect_telegram(
                     )
             except Exception as exc:
                 logger.warning("Failed reading TG channel @%s: %s", channel, exc)
+
+        # Read configured Telegram bots (e.g. "Работа и вакансии на hh.ru")
+        if profile.telegram_bots:
+            wanted_bots = [b.strip().lower() for b in profile.telegram_bots if b.strip()]
+            matched_dialogs: list[tuple[str, object]] = []
+            try:
+                async for dialog in client.iter_dialogs():
+                    dname = (getattr(dialog, "name", "") or "").strip()
+                    entity = getattr(dialog, "entity", None)
+                    uname = (getattr(entity, "username", "") or "").strip()
+                    dname_l = dname.lower()
+                    uname_l = uname.lower()
+                    for wb in wanted_bots:
+                        if wb in dname_l or (uname_l and wb == uname_l):
+                            matched_dialogs.append((dname or uname, entity))
+                            break
+            except Exception as exc:
+                logger.warning("Failed listing TG dialogs for bots: %s", exc)
+
+            for bot_label, entity in matched_dialogs:
+                cursor_key = f"bot:{bot_label}"
+                last_id = db.get_channel_cursor(cursor_key)
+                max_seen = last_id
+                try:
+                    async for msg in client.iter_messages(
+                        entity, min_id=last_id, limit=limit_per_channel
+                    ):
+                        if not msg.id:
+                            continue
+                        if msg.id > max_seen:
+                            max_seen = msg.id
+                        text = (msg.message or "").strip()
+                        btn_urls: list[str] = []
+                        markup = getattr(msg, "reply_markup", None)
+                        for row in getattr(markup, "rows", None) or []:
+                            for btn in getattr(row, "buttons", None) or []:
+                                burl = getattr(btn, "url", None)
+                                if burl:
+                                    btn_urls.append(str(burl))
+                        all_urls = extract_urls_from_telethon_message(text, btn_urls)
+                        hh_url = extract_hh_url(text, all_urls)
+                        habr_url = extract_habr_url(text, all_urls)
+                        if hh_url:
+                            vac_id = _HH_VACANCY_RE.search(hh_url).group(1)  # type: ignore[union-attr]
+                            collected.append(
+                                Vacancy(
+                                    source="hh",
+                                    external_id=f"hh:{vac_id}",
+                                    title=_extract_title_from_post(text),
+                                    company="",
+                                    url=hh_url,
+                                    description=text,
+                                    published_at=msg.date.isoformat() if msg.date else "",
+                                )
+                            )
+                        elif habr_url:
+                            vac_id = _HABR_VACANCY_RE.search(habr_url).group(1)  # type: ignore[union-attr]
+                            collected.append(
+                                Vacancy(
+                                    source="habr",
+                                    external_id=f"habr:{vac_id}",
+                                    title=_extract_title_from_post(text),
+                                    company="",
+                                    url=habr_url,
+                                    description=text,
+                                    published_at=msg.date.isoformat() if msg.date else "",
+                                )
+                            )
+                    if max_seen > last_id:
+                        db.set_channel_cursor(cursor_key, max_seen)
+                except Exception as exc:
+                    logger.warning("Failed reading TG bot '%s': %s", bot_label, exc)
     finally:
         await client.disconnect()
 
