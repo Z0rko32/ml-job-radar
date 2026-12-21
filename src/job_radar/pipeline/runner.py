@@ -8,6 +8,7 @@ from collections.abc import Awaitable, Callable
 import httpx
 
 from job_radar.applier.email_smtp import apply_email_vacancy
+from job_radar.applier.google_forms import apply_google_form
 from job_radar.applier.habr_playwright import apply_habr_vacancy
 from job_radar.applier.hh_playwright import apply_hh_vacancy
 from job_radar.applier.telegram_dm import apply_telegram_dm
@@ -101,6 +102,7 @@ async def run_scan_cycle(
         tg_dm_attempts_this_run = 0
         can_auto_apply_hh = auto_apply_allowed
         can_auto_apply_habr = auto_apply_allowed
+        can_auto_apply_gform = auto_apply_allowed
         can_auto_apply_email = auto_apply_allowed
         can_auto_apply_tg_dm = auto_apply_allowed and settings.tg_dm_enabled
 
@@ -205,6 +207,10 @@ async def run_scan_cycle(
                     source_allowed = can_auto_apply_habr
                     min_score_needed = settings.auto_apply_min_score
                     under_kind_limit = True
+                elif target_kind == "google_form":
+                    source_allowed = can_auto_apply_gform
+                    min_score_needed = settings.auto_apply_min_score
+                    under_kind_limit = True
                 else:
                     source_allowed = False
                     min_score_needed = settings.auto_apply_min_score
@@ -250,6 +256,10 @@ async def run_scan_cycle(
                         outcome = await apply_habr_vacancy(
                             apply_vac, scored.cover_letter, settings
                         )
+                    elif target_kind == "google_form":
+                        outcome = await apply_google_form(
+                            vacancy, target_value, settings, profile
+                        )
                     elif target_kind == "email":
                         outcome = await apply_email_vacancy(
                             vacancy, target_value, scored.cover_letter, settings, profile
@@ -275,6 +285,8 @@ async def run_scan_cycle(
                             can_auto_apply_hh = False
                         elif target_kind == "habr":
                             can_auto_apply_habr = False
+                        elif target_kind == "google_form":
+                            can_auto_apply_gform = False
                         elif target_kind == "email":
                             can_auto_apply_email = False
                         else:

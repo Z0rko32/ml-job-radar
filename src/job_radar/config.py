@@ -12,6 +12,7 @@ class CandidateProfile(BaseModel):
     city: str = ""
     github: str = ""
     telegram: str = ""
+    hh_resume_url: str = ""
     resume_text: str
 
 

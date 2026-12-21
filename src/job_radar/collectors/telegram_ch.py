@@ -33,6 +33,10 @@ _HABR_VACANCY_RE = re.compile(
     r"https?://career\.habr\.com/vacancies/(\d+)",
     re.IGNORECASE,
 )
+_GFORM_RE = re.compile(
+    r"https?://(?:docs\.google\.com/forms/[^\s<>()]+|forms\.gle/[a-zA-Z0-9_-]+)",
+    re.IGNORECASE,
+)
 _EMAIL_RE = re.compile(
     r"\b([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})\b",
 )
@@ -141,6 +145,14 @@ def extract_habr_url(text: str, links: list[str] | None = None) -> str:
     return ""
 
 
+def extract_google_form_url(text: str, links: list[str] | None = None) -> str:
+    for candidate in [*(links or []), text or ""]:
+        m = _GFORM_RE.search(candidate)
+        if m:
+            return m.group(0).rstrip(".,;)")
+    return ""
+
+
 def extract_email_contact(text: str) -> str:
     for raw_email in _EMAIL_RE.findall(text or ""):
         low = raw_email.lower().strip(".")
@@ -175,6 +187,9 @@ def extract_apply_target(vacancy: Vacancy) -> tuple[str, str]:
     habr_url = extract_habr_url(text)
     if habr_url:
         return ("habr", habr_url)
+    gform_url = extract_google_form_url(text)
+    if gform_url:
+        return ("google_form", gform_url)
     email = extract_email_contact(vacancy.description)
     if email:
         return ("email", email)

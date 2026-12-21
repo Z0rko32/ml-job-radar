@@ -3,6 +3,7 @@ candidate:
   city: "Ростов-на-Дону"
   github: "https://github.com/Z0rko32"
   telegram: "@Zorko32"
+  hh_resume_url: "https://rostov.hh.ru/resume/62e5151fff0afc74e20039ed1f485761753637"
   resume_text: |
     Студент 4 курса ДГТУ (Ростов-на-Дону), направление «Машинное обучение и искусственный интеллект».
     Ищу стажировку или junior-позицию (ML Engineer, Data Scientist, MLOps, AI/LLM Engineer).

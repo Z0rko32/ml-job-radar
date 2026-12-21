@@ -177,6 +177,9 @@ def _deterministic_personal_answer(
     if not q or len(q) > 120:
         return None
     hits: list[str] = []
+    if ("ссылк" in q and "резюме" in q) or "resume url" in q or "resume link" in q:
+        if profile.candidate.hh_resume_url:
+            hits.append(profile.candidate.hh_resume_url)
     if any(k in q for k in ("github", "гитхаб", "репозитор")):
         if profile.candidate.github:
             hits.append(profile.candidate.github)
