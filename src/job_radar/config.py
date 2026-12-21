@@ -31,6 +31,7 @@ class FilterConfig(BaseModel):
 class ProfileConfig(BaseModel):
     candidate: CandidateProfile
     hh_queries: list[str] = Field(default_factory=list)
+    bigtech_employer_ids: list[str] = Field(default_factory=list)
     habr_queries: list[str] = Field(default_factory=list)
     telegram_channels: list[str] = Field(default_factory=list)
     telegram_bots: list[str] = Field(default_factory=list)

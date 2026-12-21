@@ -220,4 +220,37 @@ async def collect_hh(profile: ProfileConfig, client: httpx.AsyncClient) -> list[
                 if item.external_id not in seen:
                     seen.add(item.external_id)
                     collected.append(item)
+
+    if profile.bigtech_employer_ids:
+        bt_slices = (
+            ("remote", {"area": 113, "work_format": "REMOTE"}),
+            ("rostov", {"area": 76}),
+        )
+        for slice_name, extra in bt_slices:
+            if req_idx > 0:
+                await asyncio.sleep(0.8)
+            req_idx += 1
+            query_pairs: list[tuple[str, str | int]] = [
+                ("text", "стажер OR intern OR стажировка OR junior"),
+                ("order_by", "publication_time"),
+                ("search_period", 7),
+                ("items_on_page", 20),
+            ]
+            for k, v in extra.items():
+                query_pairs.append((k, v))
+            for eid in profile.bigtech_employer_ids:
+                query_pairs.append(("employer_id", str(eid)))
+            url = f"https://hh.ru/search/vacancy?{urlencode(query_pairs, doseq=True)}"
+            resp = await client.get(url, headers=_BROWSER_HEADERS, follow_redirects=True)
+            resp.raise_for_status()
+            for item in parse_hh_html(resp.text):
+                if slice_name == "remote" and "удалён" not in item.location.lower():
+                    item.location = f"{item.location} (Удалённо)".strip()
+                if item.company and not item.company.startswith("[BigTech]"):
+                    item.company = f"[BigTech] {item.company}"
+                elif not item.company:
+                    item.company = "[BigTech]"
+                if item.external_id not in seen:
+                    seen.add(item.external_id)
+                    collected.append(item)
     return collected

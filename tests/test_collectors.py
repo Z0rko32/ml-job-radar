@@ -164,3 +164,43 @@ async def test_collect_telegram_uses_web_when_telethon_disabled(tmp_path, monkey
     result = await collect_telegram(profile, settings, db)
     assert result == []
     mock_web.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_collect_hh_includes_bigtech_employers(monkeypatch):
+    from job_radar.collectors.hh import collect_hh
+    from job_radar.config import CandidateProfile, ProfileConfig
+
+    profile = ProfileConfig(
+        candidate=CandidateProfile(name="Test", resume_text="ML"),
+        hh_queries=[],
+        bigtech_employer_ids=["1740", "3529"],
+    )
+    sample_html = """
+    <html><body>
+      <template id="HH-Lux-InitialState">
+        {"vacancySearchResult":{"vacancies":[
+          {"vacancyId": 999888, "name": "Стажёр ML-инженер", "company": {"name": "Яндекс"}, "area": {"name": "Москва"}, "workFormat": [{"id": "REMOTE"}], "links": {"desktop": "https://hh.ru/vacancy/999888"}}
+        ]}}
+      </template>
+    </body></html>
+    """
+    seen_urls: list[str] = []
+
+    class FakeResp:
+        text = sample_html
+        def raise_for_status(self) -> None:
+            return None
+
+    class FakeClient:
+        async def get(self, url: str, **_kwargs):
+            seen_urls.append(url)
+            return FakeResp()
+
+    monkeypatch.setattr("job_radar.collectors.hh.asyncio.sleep", AsyncMock())
+    items = await collect_hh(profile, FakeClient())  # type: ignore[arg-type]
+    assert len(seen_urls) == 2
+    assert all("employer_id=1740" in u and "employer_id=3529" in u for u in seen_urls)
+    assert len(items) == 1
+    assert items[0].company == "[BigTech] Яндекс"
+    assert items[0].external_id == "999888"

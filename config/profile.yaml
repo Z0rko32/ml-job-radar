@@ -28,6 +28,19 @@ hh_queries:
   - "FastAPI"
   - "Аналитик данных"
 
+bigtech_employer_ids:
+  - "1740"   # Яндекс
+  - "3529"   # Сбер
+  - "78638"  # Т-Банк
+  - "15478"  # VK
+  - "2180"   # Ozon
+  - "84585"  # Авито
+  - "4233"   # X5 Tech
+  - "3776"   # МТС
+  - "41862"  # Контур
+  - "1057"   # Лаборатория Касперского
+  - "87021"  # Wildberries / RWB
+
 habr_queries:
   - "machine learning"
   - "data science"
@@ -47,6 +60,7 @@ telegram_channels:
 
 telegram_bots:
   - "Работа и вакансии на hh.ru"
+  - "hh_rabota_bot"
 
 filters:
   include_roles:
