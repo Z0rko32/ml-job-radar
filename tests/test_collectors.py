@@ -229,3 +229,15 @@ def test_parse_hh_vacancy_meta_title_company_and_archived():
     </body></html>
     """
     assert parse_hh_vacancy_meta(archived_html)["archived"] is True
+
+    live_with_i18n_html = """
+    <html><body>
+      <template id="HH-Lux-InitialState">
+        {"applicant.negotiations.vacancyArchived":"Вакансия в архиве"}
+      </template>
+      <h1 data-qa="vacancy-title">AI Engineer</h1>
+      <a data-qa="vacancy-response-link-top">Откликнуться</a>
+      <div data-qa="vacancy-description">Python, LLM, удалённо</div>
+    </body></html>
+    """
+    assert parse_hh_vacancy_meta(live_with_i18n_html)["archived"] is False

@@ -10,6 +10,7 @@ candidate:
     Формат: удалённо (РФ/откуда угодно) либо офис/гибрид в Ростове-на-Дону.
     Стек: Python, PyTorch, TensorFlow/Keras, Scikit-learn, NLP, LLM (Ollama), Faster-Whisper, FAISS (RAG),
     SQL/PostgreSQL, FastAPI, Flask, Docker, Docker Compose, Git, MLflow, DVC, GitHub Actions CI, Streamlit, aiogram.
+    ИИ-агенты, LLM-автоматизация, MCP, промпт-инжиниринг, вайбкодинг (Cursor, Claude Code, Codex, Antigravity).
     Проекты:
     1. sat-change-monitor (https://github.com/Z0rko32/sat-change-monitor): CV change detection «до/после» по спутниковым
        снимкам (U-Net ResNet34, LEVIR-CD+, Test F1 = 0.7826, IoU = 0.6429), MLflow, DVC, FastAPI, Docker, GitHub Actions CI, 47 тестов.
@@ -107,6 +108,27 @@ filters:
     - "python разработчик"
     - "python-разработчик"
     - "python developer"
+    - "ai-разработчик"
+    - "ai-решен"
+    - "ai решен"
+    - "ai-агент"
+    - "ai агент"
+    - "ии-агент"
+    - "ии агент"
+    - "ии-решен"
+    - "ии решен"
+    - "ai/ml"
+    - "ml/ai"
+    - "genai"
+    - "generative ai"
+    - "промпт-инженер"
+    - "prompt engineer"
+    - "вайбкод"
+    - "vibe cod"
+    - "ai-специалист"
+    - "ai специалист"
+    - "ии-специалист"
+    - "ии специалист"
   exclude_roles:
     - "1с"
     - "1c"

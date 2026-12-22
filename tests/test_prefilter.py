@@ -186,3 +186,24 @@ def test_rejects_foreign_language_and_usdt_scam(profile):
     )
     assert r_usdt.passed is False
     assert "scam" in r_usdt.reason
+
+
+def test_passes_ai_solutions_and_prompt_roles_without_matching_driver(profile):
+    r_solutions = evaluate_vacancy(
+        _v("Инженер внедрения AI-решений", "", loc="Москва (Удалённо)"),
+        profile,
+    )
+    assert r_solutions.passed is True
+
+    r_prompt = evaluate_vacancy(
+        _v("Промпт-инженер / AI-разработчик", "", loc="Удалённо"),
+        profile,
+    )
+    assert r_prompt.passed is True
+
+    r_driver = evaluate_vacancy(
+        _v("Водитель категории С", "", loc="Удалённо"),
+        profile,
+    )
+    assert r_driver.passed is False
+    assert r_driver.reason == "not_ml_ds_role"

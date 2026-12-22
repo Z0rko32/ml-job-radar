@@ -179,7 +179,16 @@ def parse_hh_vacancy_meta(html: str) -> dict[str, object]:
     title_el = soup.select_one('[data-qa="vacancy-title"], h1')
     company_el = soup.select_one('[data-qa="vacancy-company-name"]')
     archived_el = soup.select_one('[data-qa="vacancy-archived-notification"]')
-    archived = archived_el is not None or "вакансия в архиве" in (html or "").lower()
+    has_apply_btn = soup.select_one('[data-qa="vacancy-response-link-top"]') is not None
+    # Strip <script>/<style>/<template> because HH embeds i18n string "Вакансия в архиве"
+    # inside <template id="HH-Lux-InitialState"> on every live vacancy page.
+    visible_soup = BeautifulSoup(html or "", "html.parser")
+    for tag in visible_soup.find_all(["script", "style", "template"]):
+        tag.decompose()
+    visible_text = visible_soup.get_text(" ", strip=True).lower()
+    archived = archived_el is not None or (
+        not has_apply_btn and "вакансия в архиве" in visible_text
+    )
     return {
         "title": title_el.get_text(" ", strip=True) if title_el else "",
         "company": company_el.get_text(" ", strip=True) if company_el else "",
