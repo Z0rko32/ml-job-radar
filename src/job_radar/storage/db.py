@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from job_radar.models import RunStats, ScoredVacancy, Vacancy
@@ -91,6 +91,26 @@ class JobDatabase:
                     sent INTEGER NOT NULL,
                     errors_json TEXT NOT NULL DEFAULT '[]'
                 );
+
+                CREATE TABLE IF NOT EXISTS outreach_targets (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    contact_email TEXT NOT NULL UNIQUE,
+                    company TEXT NOT NULL,
+                    url TEXT NOT NULL DEFAULT '',
+                    careers_url TEXT NOT NULL DEFAULT '',
+                    contact_name TEXT NOT NULL DEFAULT '',
+                    focus TEXT NOT NULL DEFAULT '',
+                    notes TEXT NOT NULL DEFAULT '',
+                    site_context TEXT NOT NULL DEFAULT '',
+                    selected_project TEXT NOT NULL DEFAULT '',
+                    subject TEXT NOT NULL DEFAULT '',
+                    body TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'new',
+                    is_fallback INTEGER NOT NULL DEFAULT 0,
+                    sent_at TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_outreach_status ON outreach_targets(status);
                 """
             )
             # Safe idempotent migration for existing databases
@@ -100,6 +120,13 @@ class JobDatabase:
             for col_name, col_def in _VACANCY_MIGRATION_COLUMNS.items():
                 if col_name not in existing_cols:
                     conn.execute(f"ALTER TABLE vacancies ADD COLUMN {col_name} {col_def}")
+            outreach_cols = {
+                row["name"] for row in conn.execute("PRAGMA table_info(outreach_targets)").fetchall()
+            }
+            if "is_fallback" not in outreach_cols:
+                conn.execute(
+                    "ALTER TABLE outreach_targets ADD COLUMN is_fallback INTEGER NOT NULL DEFAULT 0"
+                )
 
     def is_duplicate(self, vacancy: Vacancy) -> bool:
         fp = compute_fingerprint(vacancy)
@@ -354,3 +381,149 @@ class JobDatabase:
                 counts["total"] += int(r["cnt"])
         counts["auto_applied_today"] = self.count_auto_applied_today()
         return counts
+
+    def upsert_outreach_target(
+        self,
+        company: str,
+        contact_email: str,
+        url: str = "",
+        careers_url: str = "",
+        contact_name: str = "",
+        focus: str = "",
+        status: str = "new",
+        notes: str = "",
+    ) -> str:
+        email = contact_email.strip().lower()
+        allowed_statuses = {"new", "draft_ready", "approved", "sent", "replied", "skipped"}
+        req_status = status.strip().lower()
+        if req_status not in allowed_statuses:
+            req_status = "new"
+        now = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT status, subject, body FROM outreach_targets WHERE contact_email = ?",
+                (email,),
+            ).fetchone()
+            if row is None:
+                conn.execute(
+                    """
+                    INSERT INTO outreach_targets (
+                        contact_email, company, url, careers_url, contact_name,
+                        focus, notes, status, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        email,
+                        company.strip(),
+                        url.strip(),
+                        careers_url.strip(),
+                        contact_name.strip(),
+                        focus.strip(),
+                        notes.strip(),
+                        req_status,
+                        now,
+                    ),
+                )
+                return req_status
+
+            existing_status = str(row["status"])
+            if existing_status in ("sent", "replied"):
+                final_status = existing_status
+            elif req_status in ("approved", "skipped"):
+                final_status = req_status
+            elif req_status == "new" and not (row["subject"] or row["body"]):
+                final_status = "new"
+            else:
+                final_status = existing_status
+
+            conn.execute(
+                """
+                UPDATE outreach_targets SET
+                    company = ?, url = ?, careers_url = ?, contact_name = ?,
+                    focus = ?, notes = ?, status = ?, updated_at = ?
+                WHERE contact_email = ?
+                """,
+                (
+                    company.strip(),
+                    url.strip(),
+                    careers_url.strip(),
+                    contact_name.strip(),
+                    focus.strip(),
+                    notes.strip(),
+                    final_status,
+                    now,
+                    email,
+                ),
+            )
+            return final_status
+
+    def get_outreach_by_email(self, contact_email: str) -> dict | None:
+        email = contact_email.strip().lower()
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM outreach_targets WHERE contact_email = ?",
+                (email,),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def list_outreach_targets(self, statuses: tuple[str, ...] | None = None) -> list[dict]:
+        with self._connect() as conn:
+            if statuses:
+                placeholders = ",".join("?" for _ in statuses)
+                rows = conn.execute(
+                    f"SELECT * FROM outreach_targets WHERE status IN ({placeholders}) ORDER BY id ASC",
+                    tuple(statuses),
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM outreach_targets ORDER BY id ASC").fetchall()
+            return [dict(r) for r in rows]
+
+    def save_outreach_draft(
+        self,
+        contact_email: str,
+        site_context: str,
+        selected_project: str,
+        subject: str,
+        body: str,
+        status: str = "draft_ready",
+        is_fallback: bool = False,
+    ) -> None:
+        email = contact_email.strip().lower()
+        now = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE outreach_targets SET
+                    site_context = ?, selected_project = ?, subject = ?, body = ?,
+                    status = ?, is_fallback = ?, updated_at = ?
+                WHERE contact_email = ? AND status NOT IN ('sent', 'replied')
+                """,
+                (site_context, selected_project, subject, body, status, int(is_fallback), now, email),
+            )
+
+    def mark_outreach_sent(self, contact_email: str) -> None:
+        email = contact_email.strip().lower()
+        now = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE outreach_targets SET status = 'sent', sent_at = ?, updated_at = ?
+                WHERE contact_email = ?
+                """,
+                (now, now, email),
+            )
+
+    def count_outreach_sent_last_24h(self) -> int:
+        cutoff = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) as cnt FROM outreach_targets
+                WHERE status IN ('sent', 'replied') AND sent_at != '' AND sent_at >= ?
+                """,
+                (cutoff,),
+            ).fetchone()
+            return int(row["cnt"]) if row else 0
+
+    def count_outreach_sent_today(self) -> int:
+        return self.count_outreach_sent_last_24h()

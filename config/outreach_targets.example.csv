@@ -1,0 +1,4 @@
+company,url,careers_url,contact_email,contact_name,focus,status,notes
+VoiceRAG Studio,https://example.com,https://example.com/careers,hr@voicerag-demo.example.invalid,Анна,LLM и голосовые RAG-ассистенты для бизнеса,new,Тестовая строка (замени на реальную компанию)
+GeoVision AI,https://example.com,,jobs@geovision-demo.example.invalid,,Computer Vision и анализ спутниковых снимков,new,Тестовая строка (замени на реальную компанию)
+AutoFlow Agents,https://example.com,,cto@autoflow-demo.example.invalid,Дмитрий,ИИ-агенты и автоматизация бизнес-процессов на Python,new,Тестовая строка (замени на реальную компанию)
