@@ -92,7 +92,7 @@ _PROJECT_CATALOG: dict[str, tuple[tuple[str, ...], str]] = {
         ),
         "ML Job Radar (github.com/Z0rko32/ml-job-radar) — автономный Python-агент мониторинга "
         "вакансий и автооткликов (aiogram 3, httpx, Playwright, SQLite, локальная Qwen 3.5:9B, "
-        "IMAP/SMTP, 56 автотестов).",
+        "IMAP/SMTP, pytest-покрытие).",
     ),
     "Dota 2 Match Predictor": (
         (
@@ -112,23 +112,110 @@ _PROJECT_CATALOG: dict[str, tuple[tuple[str, ...], str]] = {
     ),
 }
 
-_OUTREACH_SYSTEM_PROMPT = """Ты помогаешь студенту 4 курса ДГТУ (Радион Кныш, направление «Машинное обучение и ИИ») написать короткое, живое, персональное холодное письмо в российскую AI/ML-компанию или студию автоматизации.
+_OUTREACH_SYSTEM_PROMPT = """Ты пишешь короткое, живое холодное письмо ОТ ПЕРВОГО ЛИЦА от имени Радиона Кныша (студент 4 курса ДГТУ, направление «Машинное обучение и ИИ»).
+Цель письма — попасть на стажировку или Junior ML / Python / AI-позицию (не продавать B2B-услугу и не предлагать внедрить продукт!).
 
 Верни СТРОГО валидный JSON:
 {
   "subject": "<короткая тема письма, 3–7 слов, без спам-триггеров и восклицательных знаков>",
-  "body": "<текст письма на русском, 4–6 предложений>"
+  "body": "<текст письма на русском от 1-го лица, 4–6 предложений>"
 }
 
 Жёсткие правила:
-- Ровно 4–6 предложений. Без воды, канцелярита и списка из 10 технологий.
-- ЗАПРЕЩЕНЫ шаблонные ИИ-вступления и канцелярит: «Я с большим интересом изучил», «Буду рад стать частью вашей команды», «Меня вдохновляет», «Позвольте представиться», «Уверен, что мой опыт идеально подойдёт», «буду благодарен за», «уместен для ваших задач», «готов рассмотреть возможность».
-- Не злоупотребляй словом-паразитом «уже» (максимум 1 раз на письмо, лучше вообще без него).
-- Начни сразу по делу (если известно имя контакта — обратись по имени).
-- Упомяни ТОЛЬКО ОДИН выбранный проект (его передадут в сообщении) с конкретными фактами, не выдумывай коммерческий опыт.
-- В конце — простой понятный призыв к действию: выполнить небольшое тестовое задание или коротко созвониться на 10–15 минут.
+- СТРОГО 1-е лицо («я учусь», «собрал проект», «ищу стажировку»). ЗАПРЕЩЕНО 3-е лицо («Пишу вам от Радиона Кныша», «Радион Кныш написал вам», «мой кандидат»).
+- Тон кандидата на стажировку/Junior-роль, НЕ продажника. ЗАПРЕЩЕНЫ B2B-формулировки: «предлагаю внедрить», «сэкономить бюджет», «ваш продукт требует», «упростит интеграцию в ваши решения», «масштабировать ваш бизнес».
+- Если КОНТАКТ указан как «не указано» или пуст — СТРОГО ЗАПРЕЩЕНО выдумывать любое имя получателя («Пётр», «Алексей», «Игорь», «Александр» и т.п.). Начни нейтрально: «Добрый день!» или «Здравствуйте!».
+- Используй ТОЛЬКО факты, стек и метрики из блока «WHITELIST ФАКТОВ ВЫБРАННОГО ПРОЕКТА». ЗАПРЕЩЕНО выдумывать другие домены, цифры или метрики (например, не называй спутниковый проект медицинским и не путай свой учебный/пет-проект с продуктами компании).
+- Ровно 4–6 предложений. Без воды, канцелярита и опечаток.
+- ЗАПРЕЩЕНЫ шаблонные фразы и канцелярит: «Я с большим интересом изучил», «Буду рад стать частью вашей команды», «Меня вдохновляет», «Позвольте представиться», «Уверен, что мой опыт идеально подойдёт», «буду благодарен за», «уместен для ваших задач», «готов рассмотреть возможность».
+- ЗАПРЕЩЕНО слово «уже» (0 раз на всё письмо).
+- Коротко упомяни, что резюме приложено в PDF.
+- Не пиши «вот ссылка» или «вот пример», если в тексте нет самого URL — ссылки на GitHub и контакты добавятся в подписи автоматически.
+- В конце — простой призыв к действию: выполнить небольшое тестовое задание или коротко созвониться на 10–15 минут.
 - Не дублируй подпись с контактами в конце — она добавится автоматически.
 """
+
+_ALLOWED_OPENERS = {
+    "здравствуйте",
+    "добрый",
+    "доброе",
+    "доброй",
+    "привет",
+    "коллеги",
+    "команда",
+    "ребята",
+}
+_HALLUCINATED_NAME_RE = re.compile(
+    r"^\s*([А-ЯЁ][а-яё]{2,15})\s*,\s*(?:добрый|доброе|доброй|здравствуй|привет|команда|ваш|[А-ЯЁA-Z])",
+)
+_THIRD_PERSON_PATTERNS = (
+    re.compile(r"\bот\s+радиона\b", re.IGNORECASE),
+    re.compile(r"радион\s+кныш.{0,45}(написал|разработал|ищет|предлагает|студент)", re.IGNORECASE),
+)
+_BANNED_PHRASES = (
+    "предлагаю внедрить",
+    "сэкономить бюджет",
+    "ваш продукт требует",
+    "я с большим интересом изучил",
+    "буду рад стать частью вашей команды",
+    "позвольте представиться",
+    "уверен, что мой опыт идеально подойдёт",
+    "уверен, что мой опыт идеально подойдет",
+)
+_UZHE_RE = re.compile(r"\bуже\b", re.IGNORECASE)
+_DANGLING_LINK_RE = re.compile(
+    r"\b(вот\s+ссылка|ссылка\s+на\s+репозиторий|вот\s+небольшой\s+пример)\b",
+    re.IGNORECASE,
+)
+_CTA_RE = re.compile(r"(тестов|созвон|обсуд|связ|напиш)", re.IGNORECASE)
+_RESUME_RE = re.compile(r"(резюме|pdf)", re.IGNORECASE)
+
+
+def validate_outreach_draft(
+    subject: str,
+    body: str,
+    contact_name: str,
+    company: str = "",
+) -> list[str]:
+    issues: list[str] = []
+    subj = (subject or "").strip()
+    text = (body or "").strip()
+    if not subj:
+        issues.append("пустая тема")
+    if len(text) < 100 or len(text) > 1200:
+        issues.append(f"неподходящая длина текста ({len(text)} симв., нужно 100–1200)")
+
+    if not (contact_name or "").strip():
+        m = _HALLUCINATED_NAME_RE.match(text)
+        if m:
+            candidate = m.group(1).lower()
+            company_first = (company or "").strip().split()[0].lower() if (company or "").strip() else ""
+            if candidate not in _ALLOWED_OPENERS and candidate != company_first:
+                issues.append(f"выдуманное имя получателя «{m.group(1)}» при пустом contact_name")
+
+    for pat in _THIRD_PERSON_PATTERNS:
+        if pat.search(text):
+            issues.append("упоминание себя в 3-м лице")
+            break
+
+    low = text.lower()
+    for phrase in _BANNED_PHRASES:
+        if phrase in low:
+            issues.append(f"запрещённая/B2B-фраза «{phrase}»")
+
+    if _UZHE_RE.search(text):
+        issues.append("слово-паразит «уже»")
+
+    if _DANGLING_LINK_RE.search(text) and "http" not in low and "github.com" not in low:
+        issues.append("«висящая» ссылка без URL в тексте")
+
+    if not _RESUME_RE.search(low):
+        issues.append("нет упоминания резюме/PDF")
+
+    if not _CTA_RE.search(low):
+        issues.append("нет призыва к действию (тестовое или созвон)")
+
+    return issues
 
 
 def load_targets_csv(csv_path: Path) -> list[dict[str, str]]:
@@ -275,13 +362,16 @@ async def generate_outreach_email(
         site_context,
         target.get("notes", ""),
     )
+    contact_name = (target.get("contact_name") or "").strip()
+    company = (target.get("company") or "").strip()
     user_prompt = (
-        f"КОМПАНИЯ: {target.get('company', '')}\n"
-        f"КОНТАКТ: {target.get('contact_name', '') or 'не указано'}\n"
+        f"КОМПАНИЯ: {company}\n"
+        f"КОНТАКТ: {contact_name or 'не указано (имена получателей ЗАПРЕЩЕНЫ, начни нейтрально: «Добрый день!»)'}\n"
         f"ФОКУС: {target.get('focus', '') or 'AI/ML'}\n"
         f"ЗАМЕТКИ: {target.get('notes', '') or 'нет'}\n"
         f"КОНТЕКСТ С САЙТА:\n{site_context or '(сайт не удалось прочитать — ориентируйся на фокус компании)'}\n\n"
-        f"ВЫБРАННЫЙ ПРОЕКТ (упомяни только его):\n{project_pitch}"
+        f"WHITELIST ФАКТОВ ВЫБРАННОГО ПРОЕКТА (используй только этот проект и эти факты, ничего не додумывай):\n"
+        f"{project_pitch}"
     )
 
     endpoint = f"{settings.llm_base_url.rstrip('/')}/chat/completions"
@@ -289,35 +379,58 @@ async def generate_outreach_email(
     if settings.llm_api_key:
         headers["Authorization"] = f"Bearer {settings.llm_api_key}"
 
-    payload = {
-        "model": settings.llm_model,
-        "temperature": 0.35,
-        "response_format": {"type": "json_object"},
-        "think": False,
-        "reasoning_effort": "none",
-        "messages": [
-            {"role": "system", "content": _OUTREACH_SYSTEM_PROMPT},
-            {"role": "user", "content": user_prompt},
-        ],
-    }
+    messages = [
+        {"role": "system", "content": _OUTREACH_SYSTEM_PROMPT},
+        {"role": "user", "content": user_prompt},
+    ]
 
     try:
-        resp = await client.post(
-            endpoint,
-            headers=headers,
-            json=payload,
-            timeout=settings.llm_timeout_seconds,
-        )
-        resp.raise_for_status()
-        content = resp.json()["choices"][0]["message"]["content"]
-        parsed = _parse_llm_json(content)
-        subject = str(parsed.get("subject") or "").strip().replace("!", "")
-        body = str(parsed.get("body") or "").strip()
-        if not subject or not body or len(body) < 40:
-            raise ValueError("Empty outreach draft from LLM")
-        return project_name, subject, body, False
+        last_issues: list[str] = []
+        for attempt in range(2):
+            payload = {
+                "model": settings.llm_model,
+                "temperature": 0.35 if attempt == 0 else 0.2,
+                "response_format": {"type": "json_object"},
+                "think": False,
+                "reasoning_effort": "none",
+                "messages": messages,
+            }
+            resp = await client.post(
+                endpoint,
+                headers=headers,
+                json=payload,
+                timeout=settings.llm_timeout_seconds,
+            )
+            resp.raise_for_status()
+            content = resp.json()["choices"][0]["message"]["content"]
+            parsed = _parse_llm_json(content)
+            subject = str(parsed.get("subject") or "").strip().replace("!", "")
+            body = str(parsed.get("body") or "").strip()
+            last_issues = validate_outreach_draft(subject, body, contact_name, company)
+            if not last_issues:
+                return project_name, subject, body, False
+            if attempt == 0:
+                logger.info(
+                    "Outreach post-check retry for %s: %s",
+                    company,
+                    "; ".join(last_issues),
+                )
+                messages = [
+                    *messages,
+                    {"role": "assistant", "content": content},
+                    {
+                        "role": "user",
+                        "content": (
+                            "Исправь черновик и верни ТОЛЬКО валидный JSON. Нарушения: "
+                            + "; ".join(last_issues)
+                            + ". Пиши строго от 1-го лица как кандидат на стажировку/Junior ML, "
+                            "без выдуманных имён, без слова «уже», без B2B-продаж и без выдуманных доменов."
+                        ),
+                    },
+                ]
+        raise ValueError("Outreach draft failed post-check: " + "; ".join(last_issues))
     except Exception as exc:
-        logger.warning("Outreach LLM fallback for %s: %s", target.get("company"), exc)
+        logger.warning("Outreach LLM fallback for %s: %s", company, exc)
         subject, body = build_fallback_outreach_email(target, project_name, project_pitch, profile)
         return project_name, subject, body, True
 
@@ -350,7 +463,9 @@ def write_drafts_markdown(drafts: list[dict], output_path: Path) -> None:
             f"- **Тема:** {d.get('subject') or '—'}",
         ]
         if is_fallback:
-            meta_lines.append("- **Источник текста:** ⚠️ Fallback-шаблон (Ollama была недоступна)")
+            meta_lines.append(
+                "- **Источник текста:** ⚠️ Fallback-шаблон (Ollama недоступна или черновик не прошёл пост-чек)"
+            )
         lines.extend(
             [
                 *meta_lines,
@@ -371,10 +486,13 @@ async def run_prepare(
     profile: ProfileConfig,
     db: JobDatabase,
     client: httpx.AsyncClient | None = None,
+    force: bool = False,
 ) -> dict[str, int]:
     synced = sync_csv_to_db(csv_path, db)
-    pending = db.list_outreach_targets(statuses=("new",))
+    target_statuses = ("new", "draft_ready") if force else ("new",)
+    pending = db.list_outreach_targets(statuses=target_statuses)
     prepared = 0
+    fallbacks = 0
 
     own_client = client is None
     if own_client:
@@ -400,13 +518,20 @@ async def run_prepare(
                 is_fallback=is_fallback,
             )
             prepared += 1
+            if is_fallback:
+                fallbacks += 1
     finally:
         if own_client and client is not None:
             await client.aclose()
 
     drafts = db.list_outreach_targets(statuses=("draft_ready", "approved"))
     write_drafts_markdown(drafts, drafts_path)
-    return {"synced": synced, "prepared": prepared, "drafts_total": len(drafts)}
+    return {
+        "synced": synced,
+        "prepared": prepared,
+        "fallbacks": fallbacks,
+        "drafts_total": len(drafts),
+    }
 
 
 async def run_send(
@@ -485,6 +610,11 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Personalized cold outreach for ML Job Radar")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--prepare", action="store_true", help="Parse sites and generate drafts via Ollama")
+    mode.add_argument(
+        "--force-prepare",
+        action="store_true",
+        help="Regenerate drafts for new and draft_ready rows (keeps approved/sent/replied untouched)",
+    )
     mode.add_argument("--send", action="store_true", help="Send approved outreach drafts via Yandex SMTP")
     parser.add_argument("--dry-run", action="store_true", help="Preview --send without sending emails")
     parser.add_argument("--csv", type=Path, default=DEFAULT_TARGETS_CSV, help="Path to targets CSV")
@@ -506,10 +636,20 @@ def main(argv: list[str] | None = None) -> None:
     db = JobDatabase(settings.db_path)
     db.init()
 
-    if args.prepare:
-        result = asyncio.run(run_prepare(args.csv, args.drafts, settings, profile, db))
+    if args.prepare or args.force_prepare:
+        result = asyncio.run(
+            run_prepare(
+                args.csv,
+                args.drafts,
+                settings,
+                profile,
+                db,
+                force=bool(args.force_prepare),
+            )
+        )
         print(
-            f"Prepared: synced={result['synced']}, new_drafts={result['prepared']}, "
+            f"Prepared (force={bool(args.force_prepare)}): synced={result['synced']}, "
+            f"new_drafts={result['prepared']}, fallbacks={result['fallbacks']}, "
             f"total_in_md={result['drafts_total']} -> {args.drafts}"
         )
     else:

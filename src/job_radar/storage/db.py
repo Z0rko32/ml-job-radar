@@ -427,8 +427,10 @@ class JobDatabase:
                 return req_status
 
             existing_status = str(row["status"])
-            if existing_status in ("sent", "replied"):
-                final_status = existing_status
+            if existing_status == "replied":
+                final_status = "replied"
+            elif existing_status == "sent":
+                final_status = "replied" if req_status == "replied" else "sent"
             elif req_status in ("approved", "skipped"):
                 final_status = req_status
             elif req_status == "new" and not (row["subject"] or row["body"]):

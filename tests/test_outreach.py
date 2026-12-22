@@ -18,6 +18,7 @@ from job_radar.outreach import (
     run_prepare,
     run_send,
     select_best_project,
+    validate_outreach_draft,
 )
 from job_radar.storage.db import JobDatabase
 
@@ -141,7 +142,7 @@ async def test_prepare_generates_drafts_writes_markdown_and_dedups(tmp_path: Pat
                                     '{"subject":"Стажёр ML / LLM в VoiceAI",'
                                     '"body":"Анна, добрый день! Учусь на 4 курсе ДГТУ (ML и ИИ), '
                                     'собрал LogiVoice AI на Faster-Whisper, FAISS и локальной Llama. '
-                                    'Готов сделать небольшое тестовое задание или коротко созвониться."}'
+                                    'Резюме приложил в PDF, готов сделать небольшое тестовое задание или коротко созвониться."}'
                                 )
                             }
                         }
@@ -305,3 +306,171 @@ async def test_rolling_24h_limit_replied_guard_and_csv_email_dedup(tmp_path: Pat
 
     # Alpha duplicate row must not exist separately
     assert len([r for r in db.list_outreach_targets() if "alpha" in r["contact_email"]]) == 1
+
+
+def test_validate_outreach_draft_rules():
+    good_body = (
+        "Добрый день! Я учусь на 4 курсе ДГТУ по направлению ML и ИИ и ищу стажировку "
+        "или Junior ML-позицию. Собрал проект Sat Change Monitor для детекции застройки "
+        "на спутниковых снимках (U-Net ResNet34, F1=0.7826). Резюме приложил в PDF, "
+        "готов сделать небольшое тестовое задание или созвониться на 10–15 минут."
+    )
+    assert validate_outreach_draft("Стажировка ML в компании", good_body, "", "Smart Engines") == []
+
+    hallucinated = good_body.replace("Добрый день!", "Пётр, добрый день!")
+    issues = validate_outreach_draft("Стажировка ML", hallucinated, "", "Friflex")
+    assert any("выдуманное имя" in i for i in issues)
+
+    # Named greeting is allowed when contact_name is provided
+    assert validate_outreach_draft("Стажировка ML", hallucinated, "Пётр", "Friflex") == []
+
+    # 3rd-person, B2B pitch, and filler word must be flagged
+    bad_tone = (
+        "Здравствуйте! Пишу вам от Радиона Кныша, он уже разработал решение и "
+        "предлагаю внедрить его, чтобы сэкономить бюджет вашей команды. "
+        "Приложил резюме в PDF и готов обсудить детали на коротком созвоне."
+    )
+    bad_issues = validate_outreach_draft("Тема", bad_tone, "", "EORA")
+    assert any("3-м лице" in i for i in bad_issues)
+    assert any("запрещённая/B2B-фраза" in i for i in bad_issues)
+    assert any("уже" in i for i in bad_issues)
+
+    # Dangling link promise without URL, plus missing resume/PDF and CTA
+    dangling = (
+        "Добрый день! Я учусь на 4 курсе ДГТУ по направлению ML и ИИ и собрал проект "
+        "Sat Change Monitor (U-Net ResNet34, F1=0.7826), а вот ссылка на репозиторий "
+        "для подробного знакомства с кодом и архитектурой."
+    )
+    dangling_issues = validate_outreach_draft("Тема", dangling, "", "KTS")
+    assert any("ссылка" in i for i in dangling_issues)
+    assert any("резюме" in i for i in dangling_issues)
+    assert any("призыва к действию" in i for i in dangling_issues)
+
+
+def test_upsert_allows_sent_to_replied_from_csv_without_downgrade(tmp_path: Path):
+    db = JobDatabase(tmp_path / "test.db")
+    db.init()
+    db.upsert_outreach_target("ReplyCo", "hr@reply.test", status="approved")
+    db.save_outreach_draft("hr@reply.test", "", "LogiVoice AI", "Subj", "Body", status="approved")
+    db.mark_outreach_sent("hr@reply.test")
+    assert db.count_outreach_sent_last_24h() == 1
+
+    # sent cannot be downgraded back to new/draft_ready/approved/skipped
+    for bad in ("new", "draft_ready", "approved", "skipped"):
+        assert db.upsert_outreach_target("ReplyCo", "hr@reply.test", status=bad) == "sent"
+
+    # manual sent -> replied transition from CSV IS allowed and preserves sent_at for 24h cap
+    assert db.upsert_outreach_target("ReplyCo", "  HR@REPLY.TEST ", status="replied") == "replied"
+    row = db.get_outreach_by_email("hr@reply.test")
+    assert row is not None and row["status"] == "replied"
+    assert row["sent_at"]
+    assert db.count_outreach_sent_last_24h() == 1
+
+    # replied cannot be overwritten to any other status
+    for bad in ("new", "draft_ready", "approved", "skipped", "sent"):
+        assert db.upsert_outreach_target("ReplyCo", "hr@reply.test", status=bad) == "replied"
+
+
+@pytest.mark.asyncio
+async def test_prepare_retry_on_postcheck_and_force_preserves_protected_statuses(tmp_path: Path):
+    db = JobDatabase(tmp_path / "test.db")
+    db.init()
+    csv_path = tmp_path / "targets.csv"
+    drafts_path = tmp_path / "drafts.md"
+    _write_csv(
+        csv_path,
+        [
+            {"company": "RetryCo", "contact_email": "hr@retry.test", "focus": "CV", "status": "new"},
+            {"company": "FailCo", "contact_email": "hr@fail.test", "focus": "LLM", "status": "new"},
+            {"company": "ApprovedCo", "contact_email": "hr@approved.test", "focus": "CV", "status": "approved"},
+            {"company": "SentCo", "contact_email": "hr@sent.test", "focus": "CV", "status": "sent"},
+            {"company": "RepliedCo", "contact_email": "hr@replied.test", "focus": "CV", "status": "replied"},
+        ],
+    )
+    db.upsert_outreach_target("ApprovedCo", "hr@approved.test", status="approved")
+    db.save_outreach_draft("hr@approved.test", "", "Sat Change Monitor", "KeepA", "Keep body A", status="approved")
+    db.upsert_outreach_target("SentCo", "hr@sent.test", status="approved")
+    db.save_outreach_draft("hr@sent.test", "", "Sat Change Monitor", "KeepS", "Keep body S", status="approved")
+    db.mark_outreach_sent("hr@sent.test")
+    db.upsert_outreach_target("RepliedCo", "hr@replied.test", status="approved")
+    db.save_outreach_draft("hr@replied.test", "", "Sat Change Monitor", "KeepR", "Keep body R", status="approved")
+    with db._connect() as conn:
+        conn.execute("UPDATE outreach_targets SET status = 'replied' WHERE contact_email = 'hr@replied.test'")
+
+    calls: dict[str, int] = {"retry": 0, "fail": 0}
+
+    class FakeResp:
+        def __init__(self, json_data):
+            self._json = json_data
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self._json
+
+    class FakeClient:
+        async def get(self, url, **_kwargs):
+            raise httpx.ConnectTimeout("skip")
+
+        async def post(self, url, json=None, **_kwargs):
+            user_text = json["messages"][1]["content"]
+            if "RetryCo" in user_text:
+                calls["retry"] += 1
+                if calls["retry"] == 1:
+                    body = (
+                        "Алексей, добрый день! Я учусь на 4 курсе ДГТУ по ML и ищу стажировку. "
+                        "Собрал Sat Change Monitor (U-Net ResNet34, F1=0.7826). Резюме в PDF, готов к тестовому."
+                    )
+                else:
+                    body = (
+                        "Добрый день! Я учусь на 4 курсе ДГТУ по ML и ИИ и ищу стажировку. "
+                        "Собрал Sat Change Monitor (U-Net ResNet34, F1=0.7826). "
+                        "Резюме приложил в PDF, готов сделать тестовое или созвониться."
+                    )
+            else:
+                calls["fail"] += 1
+                body = (
+                    "Игорь, добрый день! Пишу вам от Радиона Кныша, он уже готов внедрять решения. "
+                    "Собрал проект LogiVoice AI на Faster-Whisper и локальной Llama. Резюме в PDF."
+                )
+            return FakeResp(
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json_lib.dumps(
+                                    {"subject": "Стажировка ML / Python", "body": body},
+                                    ensure_ascii=False,
+                                )
+                            }
+                        }
+                    ]
+                }
+            )
+
+    json_lib = json
+    res1 = await run_prepare(csv_path, drafts_path, _settings(tmp_path), _profile(), db, client=FakeClient())  # type: ignore[arg-type]
+    assert res1["prepared"] == 2
+    assert res1["fallbacks"] == 1
+    assert calls["retry"] == 2
+    assert calls["fail"] == 2
+
+    retry_row = db.get_outreach_by_email("hr@retry.test")
+    assert retry_row is not None and retry_row["is_fallback"] == 0
+    assert retry_row["body"].startswith("Добрый день!")
+
+    fail_row = db.get_outreach_by_email("hr@fail.test")
+    assert fail_row is not None and fail_row["is_fallback"] == 1
+
+    # force=True must regenerate draft_ready (RetryCo & FailCo) and leave approved/sent/replied untouched
+    res2 = await run_prepare(
+        csv_path, drafts_path, _settings(tmp_path), _profile(), db, client=FakeClient(), force=True  # type: ignore[arg-type]
+    )
+    assert res2["prepared"] == 2
+    assert db.get_outreach_by_email("hr@approved.test")["subject"] == "KeepA"  # type: ignore[index]
+    assert db.get_outreach_by_email("hr@approved.test")["status"] == "approved"  # type: ignore[index]
+    assert db.get_outreach_by_email("hr@sent.test")["subject"] == "KeepS"  # type: ignore[index]
+    assert db.get_outreach_by_email("hr@sent.test")["status"] == "sent"  # type: ignore[index]
+    assert db.get_outreach_by_email("hr@replied.test")["subject"] == "KeepR"  # type: ignore[index]
+    assert db.get_outreach_by_email("hr@replied.test")["status"] == "replied"  # type: ignore[index]
