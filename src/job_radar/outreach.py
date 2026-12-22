@@ -482,6 +482,127 @@ def write_drafts_markdown(drafts: list[dict], output_path: Path) -> None:
     path.write_text("\n".join(lines), encoding="utf-8")
 
 
+_DRAFT_HEADER_RE = re.compile(r"^##\s+\d+\.\s+(.+?)\s+\(")
+_DRAFT_EMAIL_RE = re.compile(r"^-\s+\*\*Кому:\*\*\s+`([^`]+)`")
+_DRAFT_SUBJECT_RE = re.compile(r"^-\s+\*\*Тема:\*\*\s+(.+)$")
+
+
+def parse_drafts_markdown(text: str) -> list[dict[str, str]]:
+    """Parse edited drafts from outreach_drafts.md into structured dicts."""
+    sections = re.split(r"(?m)^(?=##\s+\d+\.\s+)", text or "")
+    parsed: list[dict[str, str]] = []
+    for sec in sections:
+        lines = sec.splitlines()
+        if not lines:
+            continue
+        hm = _DRAFT_HEADER_RE.match(lines[0].strip())
+        if not hm:
+            continue
+        company = hm.group(1).strip()
+        contact_email = ""
+        subject = ""
+        body_lines: list[str] = []
+        in_body = False
+        for raw_line in lines[1:]:
+            stripped = raw_line.strip()
+            if stripped == "---":
+                break
+            if not in_body:
+                em = _DRAFT_EMAIL_RE.match(stripped)
+                if em:
+                    contact_email = em.group(1).strip().lower()
+                    continue
+                sm = _DRAFT_SUBJECT_RE.match(stripped)
+                if sm:
+                    subject = sm.group(1).strip()
+                    continue
+                if stripped.startswith("- **"):
+                    continue
+                if not stripped:
+                    if contact_email or subject:
+                        in_body = True
+                    continue
+                in_body = True
+            body_lines.append(raw_line)
+        body = "\n".join(body_lines).strip()
+        if contact_email and subject and body:
+            parsed.append(
+                {
+                    "company": company,
+                    "contact_email": contact_email,
+                    "subject": subject,
+                    "body": body,
+                }
+            )
+    return parsed
+
+
+def import_drafts_markdown(drafts_path: Path, db: JobDatabase) -> dict[str, int]:
+    """Safely sync manual edits from outreach_drafts.md into SQLite.
+
+    Updates subject/body ONLY for rows matching both email and company name
+    whose status is currently 'draft_ready' or 'approved'. Never modifies
+    'sent', 'replied', 'new', or 'skipped' rows.
+    """
+    path = Path(drafts_path)
+    if not path.exists():
+        return {
+            "parsed": 0,
+            "updated": 0,
+            "unchanged": 0,
+            "skipped_status": 0,
+            "mismatched": 0,
+            "not_found": 0,
+        }
+    items = parse_drafts_markdown(path.read_text(encoding="utf-8"))
+    updated = 0
+    unchanged = 0
+    skipped_status = 0
+    mismatched = 0
+    not_found = 0
+
+    for item in items:
+        email = item["contact_email"]
+        existing = db.get_outreach_by_email(email)
+        if existing is None:
+            not_found += 1
+            continue
+        if (existing.get("company") or "").strip().lower() != item["company"].strip().lower():
+            logger.warning(
+                "Skipping import for %s: company mismatch (md=%r, db=%r)",
+                email,
+                item["company"],
+                existing.get("company"),
+            )
+            mismatched += 1
+            continue
+        if existing.get("status") not in ("draft_ready", "approved"):
+            skipped_status += 1
+            continue
+        if item["subject"] == (existing.get("subject") or "") and item["body"] == (existing.get("body") or ""):
+            unchanged += 1
+            continue
+        db.save_outreach_draft(
+            contact_email=email,
+            site_context=existing.get("site_context") or "",
+            selected_project=existing.get("selected_project") or "",
+            subject=item["subject"],
+            body=item["body"],
+            status=existing["status"],
+            is_fallback=False,
+        )
+        updated += 1
+
+    return {
+        "parsed": len(items),
+        "updated": updated,
+        "unchanged": unchanged,
+        "skipped_status": skipped_status,
+        "mismatched": mismatched,
+        "not_found": not_found,
+    }
+
+
 async def run_prepare(
     csv_path: Path,
     drafts_path: Path,
@@ -618,6 +739,11 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Regenerate drafts for new and draft_ready rows (keeps approved/sent/replied untouched)",
     )
+    mode.add_argument(
+        "--import-drafts",
+        action="store_true",
+        help="Import manual subject/body edits from drafts Markdown into SQLite (draft_ready/approved only)",
+    )
     mode.add_argument("--send", action="store_true", help="Send approved outreach drafts via Yandex SMTP")
     parser.add_argument("--dry-run", action="store_true", help="Preview --send without sending emails")
     parser.add_argument("--csv", type=Path, default=DEFAULT_TARGETS_CSV, help="Path to targets CSV")
@@ -654,6 +780,13 @@ def main(argv: list[str] | None = None) -> None:
             f"Prepared (force={bool(args.force_prepare)}): synced={result['synced']}, "
             f"new_drafts={result['prepared']}, fallbacks={result['fallbacks']}, "
             f"total_in_md={result['drafts_total']} -> {args.drafts}"
+        )
+    elif args.import_drafts:
+        result = import_drafts_markdown(args.drafts, db)
+        print(
+            f"Imported from {args.drafts}: parsed={result['parsed']}, updated={result['updated']}, "
+            f"unchanged={result['unchanged']}, skipped_status={result['skipped_status']}, "
+            f"mismatched={result['mismatched']}, not_found={result['not_found']}"
         )
     else:
         result = asyncio.run(

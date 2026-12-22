@@ -15,6 +15,7 @@ from job_radar.outreach import (
     CSV_FIELDNAMES,
     extract_clean_html_text,
     fetch_company_context,
+    import_drafts_markdown,
     run_prepare,
     run_send,
     select_best_project,
@@ -487,3 +488,122 @@ async def test_prepare_retry_on_postcheck_and_force_preserves_protected_statuses
     assert db.get_outreach_by_email("hr@sent.test")["status"] == "sent"  # type: ignore[index]
     assert db.get_outreach_by_email("hr@replied.test")["subject"] == "KeepR"  # type: ignore[index]
     assert db.get_outreach_by_email("hr@replied.test")["status"] == "replied"  # type: ignore[index]
+
+
+def test_import_drafts_markdown_updates_editable_and_protects_sent_replied_and_mismatched(tmp_path: Path):
+    db = JobDatabase(tmp_path / "test.db")
+    db.init()
+    drafts_path = tmp_path / "outreach_drafts.md"
+
+    # Seed editable and protected rows
+    db.upsert_outreach_target("DraftCo", "hr@draft.test", status="draft_ready")
+    db.save_outreach_draft("hr@draft.test", "ctx", "LogiVoice AI", "Old Draft", "Old body draft", status="draft_ready", is_fallback=True)
+
+    db.upsert_outreach_target("ApprovedCo", "hr@approved.test", status="approved")
+    db.save_outreach_draft("hr@approved.test", "ctx", "Sat Change Monitor", "Old Approved", "Old body approved", status="approved")
+
+    db.upsert_outreach_target("SentCo", "hr@sent.test", status="approved")
+    db.save_outreach_draft("hr@sent.test", "ctx", "LogiVoice AI", "Keep Sent", "Keep sent body", status="approved")
+    db.mark_outreach_sent("hr@sent.test")
+
+    db.upsert_outreach_target("RepliedCo", "hr@replied.test", status="approved")
+    db.save_outreach_draft("hr@replied.test", "ctx", "LogiVoice AI", "Keep Replied", "Keep replied body", status="approved")
+    db.mark_outreach_sent("hr@replied.test")
+    db.upsert_outreach_target("RepliedCo", "hr@replied.test", status="replied")
+
+    db.upsert_outreach_target("SkippedCo", "hr@skipped.test", status="skipped")
+    db.save_outreach_draft("hr@skipped.test", "ctx", "LogiVoice AI", "Keep Skipped", "Keep skipped body", status="skipped")
+
+    db.upsert_outreach_target("RealName", "hr@mismatch.test", status="draft_ready")
+    db.save_outreach_draft("hr@mismatch.test", "ctx", "LogiVoice AI", "Keep Mismatch", "Keep mismatch body", status="draft_ready")
+
+    md = """# Черновики cold outreach
+
+Инструкция...
+
+## 1. DraftCo (`draft_ready`) [FALLBACK — проверить вручную]
+- **Кому:** `HR@draft.test`
+- **Выбранный проект:** LogiVoice AI
+- **Тема:** New Draft Subject
+- **Источник текста:** ⚠️ Fallback-шаблон
+
+Новый текст черновика для DraftCo.
+Вторая строка текста.
+
+---
+
+## 2. ApprovedCo (`approved`)
+- **Кому:** `hr@approved.test`
+- **Выбранный проект:** Sat Change Monitor
+- **Тема:** New Approved Subject
+
+Новый текст для ApprovedCo.
+
+---
+
+## 3. SentCo (`sent`)
+- **Кому:** `hr@sent.test`
+- **Тема:** Hacked Sent Subject
+
+Нельзя перезаписывать sent.
+
+---
+
+## 4. RepliedCo (`replied`)
+- **Кому:** `hr@replied.test`
+- **Тема:** Hacked Replied Subject
+
+Нельзя перезаписывать replied.
+
+---
+
+## 5. SkippedCo (`skipped`)
+- **Кому:** `hr@skipped.test`
+- **Тема:** Hacked Skipped Subject
+
+Нельзя перезаписывать skipped.
+
+---
+
+## 6. WrongCompany (`draft_ready`)
+- **Кому:** `hr@mismatch.test`
+- **Тема:** Mismatched Subject
+
+Нельзя перезаписывать при несовпадении компании.
+
+---
+"""
+    drafts_path.write_text(md, encoding="utf-8")
+
+    res = import_drafts_markdown(drafts_path, db)
+    assert res == {
+        "parsed": 6,
+        "updated": 2,
+        "unchanged": 0,
+        "skipped_status": 3,
+        "mismatched": 1,
+        "not_found": 0,
+    }
+
+    draft_row = db.get_outreach_by_email("hr@draft.test")
+    assert draft_row is not None
+    assert draft_row["subject"] == "New Draft Subject"
+    assert draft_row["body"] == "Новый текст черновика для DraftCo.\nВторая строка текста."
+    assert draft_row["status"] == "draft_ready"
+    assert draft_row["is_fallback"] == 0
+
+    approved_row = db.get_outreach_by_email("hr@approved.test")
+    assert approved_row is not None
+    assert approved_row["subject"] == "New Approved Subject"
+    assert approved_row["body"] == "Новый текст для ApprovedCo."
+    assert approved_row["status"] == "approved"
+
+    assert db.get_outreach_by_email("hr@sent.test")["subject"] == "Keep Sent"  # type: ignore[index]
+    assert db.get_outreach_by_email("hr@replied.test")["subject"] == "Keep Replied"  # type: ignore[index]
+    assert db.get_outreach_by_email("hr@skipped.test")["subject"] == "Keep Skipped"  # type: ignore[index]
+    assert db.get_outreach_by_email("hr@mismatch.test")["subject"] == "Keep Mismatch"  # type: ignore[index]
+
+    # Second import with no changes must report updated=0, unchanged=2
+    res2 = import_drafts_markdown(drafts_path, db)
+    assert res2["updated"] == 0
+    assert res2["unchanged"] == 2
