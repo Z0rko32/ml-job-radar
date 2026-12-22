@@ -346,6 +346,19 @@ def test_validate_outreach_draft_rules():
     assert any("резюме" in i for i in dangling_issues)
     assert any("призыва к действию" in i for i in dangling_issues)
 
+    # Mentioning "47 автоматических тестов" must NOT count as a CTA
+    unit_tests_only = (
+        "Добрый день! Я учусь на 4 курсе ДГТУ по направлению ML и ИИ и собрал проект "
+        "Sat Change Monitor (U-Net ResNet34, F1=0.7826) с 47 автоматических тестов. "
+        "Резюме приложено в PDF, а код доступен в репозитории."
+    )
+    ut_issues = validate_outreach_draft("Тема", unit_tests_only, "", "Dbrain")
+    assert any("призыва к действию" in i for i in ut_issues)
+
+    # Explicit reference to a test assignment ("к тестовому заданию") IS a valid CTA
+    test_task_cta = unit_tests_only + " Готов к тестовому заданию."
+    assert validate_outreach_draft("Тема", test_task_cta, "", "Dbrain") == []
+
 
 def test_upsert_allows_sent_to_replied_from_csv_without_downgrade(tmp_path: Path):
     db = JobDatabase(tmp_path / "test.db")

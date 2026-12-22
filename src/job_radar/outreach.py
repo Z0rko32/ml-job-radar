@@ -167,7 +167,10 @@ _DANGLING_LINK_RE = re.compile(
     r"\b(вот\s+ссылка|ссылка\s+на\s+репозиторий|вот\s+небольшой\s+пример)\b",
     re.IGNORECASE,
 )
-_CTA_RE = re.compile(r"(тестов|созвон|обсуд|связ|напиш)", re.IGNORECASE)
+_CTA_RE = re.compile(
+    r"(тестов(?:ое|ого|ому|ом|ую|ых)|созвон|обсуд|связ|напиш)",
+    re.IGNORECASE,
+)
 _RESUME_RE = re.compile(r"(резюме|pdf)", re.IGNORECASE)
 
 
