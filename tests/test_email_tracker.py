@@ -257,3 +257,59 @@ async def test_check_email_replies_skips_unconfigured_gmail(tmp_path, monkeypatc
     monkeypatch.setattr(email_imap_mod, "_fetch_mailbox_emails_sync", fake_fetch)
     await email_imap_mod.check_email_replies(settings, db)
     assert called == ["Яндекс"]
+
+
+async def test_check_email_replies_gmail_oauth_readonly(tmp_path):
+    import base64
+    import json
+    import httpx
+    import job_radar.trackers.email_imap as email_imap_mod
+    from job_radar.config import Settings
+
+    token_file = tmp_path / "token.json"
+    original_content = json.dumps(
+        {
+            "refresh_token": "fake-refresh",
+            "client_id": "fake-client-id",
+            "client_secret": "fake-client-secret",
+            "token_uri": "https://oauth2.googleapis.com/token",
+        }
+    )
+    token_file.write_text(original_content, encoding="utf-8")
+
+    msg = EmailMessage()
+    msg["From"] = "hr@coolai.ru"
+    msg["Subject"] = "Приглашение на собеседование ML Intern"
+    msg.set_content("Здравствуйте! Приглашаем вас на техническое интервью завтра в 14:00.")
+    raw_b64 = base64.urlsafe_b64encode(msg.as_bytes()).decode("ascii")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "oauth2.googleapis.com":
+            return httpx.Response(200, json={"access_token": "fresh-tok"})
+        if request.url.path == "/gmail/v1/users/me/messages":
+            return httpx.Response(200, json={"messages": [{"id": "m1"}]})
+        if request.url.path == "/gmail/v1/users/me/messages/m1":
+            return httpx.Response(200, json={"raw": raw_b64})
+        return httpx.Response(404)
+
+    db = JobDatabase(tmp_path / "gmail.db")
+    db.init()
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as client:
+        events = await email_imap_mod._fetch_gmail_oauth_emails(token_file, db, client=client)
+        assert len(events) == 1
+        assert events[0].mailbox == "Gmail"
+        assert events[0].category == "interview"
+        assert events[0].email_rowid is not None
+        assert "14:00" in events[0].full_body
+
+        # Second call deduplicates the same message ID
+        events2 = await email_imap_mod._fetch_gmail_oauth_emails(token_file, db, client=client)
+        assert events2 == []
+
+    # token.json must never be modified
+    assert token_file.read_text(encoding="utf-8") == original_content
+
+    settings = Settings(_env_file=None, gmail_oauth_token_path=token_file)
+    assert settings.gmail_oauth_enabled is True
+    assert settings.any_imap_enabled is True

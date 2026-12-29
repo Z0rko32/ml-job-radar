@@ -72,7 +72,8 @@ async def _cmd_check_sources() -> int:
         print(f"[ERR] Telegram web (t.me/s): {exc}")
     print(
         f"[INFO] Telethon mode: {settings.telethon_enabled} | "
-        f"IMAP Yandex: {settings.imap_enabled} | Gmail IMAP: {settings.gmail_imap_enabled}"
+        f"IMAP Yandex: {settings.imap_enabled} | "
+        f"Gmail: {settings.gmail_imap_enabled or settings.gmail_oauth_enabled}"
     )
     return 0
 

@@ -88,6 +88,9 @@ class Settings(BaseSettings):
     gmail_imap_user: str = ""
     gmail_imap_password: str = ""
 
+    # Optional read-only reuse of local Gmail OAuth authorized_user token.json (never modified)
+    gmail_oauth_token_path: Path | None = None
+
     # Email SMTP auto-apply & PDF resume attachment
     resume_pdf_path: Path = Path("data/Radion_Knysh_ML_Resume.pdf")
     smtp_host: str = "smtp.yandex.ru"
@@ -109,11 +112,11 @@ class Settings(BaseSettings):
     bigtech_portals_enabled: bool = True
     bigtech_scan_interval_hours: int = 6
 
-    @field_validator("tg_api_id", "tg_owner_id", mode="before")
+    @field_validator("tg_api_id", "tg_owner_id", "gmail_oauth_token_path", mode="before")
     @classmethod
     def _empty_str_to_default(cls, value: object, info) -> object:
         if value == "":
-            return None if info.field_name == "tg_api_id" else 0
+            return None if info.field_name in ("tg_api_id", "gmail_oauth_token_path") else 0
         return value
 
     @property
@@ -129,8 +132,12 @@ class Settings(BaseSettings):
         return bool(self.gmail_imap_user.strip() and self.gmail_imap_password.strip())
 
     @property
+    def gmail_oauth_enabled(self) -> bool:
+        return bool(self.gmail_oauth_token_path and self.gmail_oauth_token_path.exists())
+
+    @property
     def any_imap_enabled(self) -> bool:
-        return self.imap_enabled or self.gmail_imap_enabled
+        return self.imap_enabled or self.gmail_imap_enabled or self.gmail_oauth_enabled
 
 
 def load_settings(env_file: Path | None = None) -> Settings:

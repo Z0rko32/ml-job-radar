@@ -455,11 +455,12 @@ def create_bot_and_dispatcher(
             if settings.imap_enabled
             else "⏸ ВЫКЛ (нет IMAP_USER/IMAP_PASSWORD в .env)"
         )
-        gmail_mode = (
-            f"▶️ ВКЛ ({_esc(settings.gmail_imap_user)})"
-            if settings.gmail_imap_enabled
-            else "⏸ ВЫКЛ (опционально: GMAIL_IMAP_*)"
-        )
+        if settings.gmail_imap_enabled:
+            gmail_mode = f"▶️ ВКЛ ({_esc(settings.gmail_imap_user)})"
+        elif settings.gmail_oauth_enabled:
+            gmail_mode = "▶️ ВКЛ (OAuth read-only)"
+        else:
+            gmail_mode = "⏸ ВЫКЛ (опционально: GMAIL_IMAP_* / GMAIL_OAUTH_TOKEN_PATH)"
         quiet_label = (
             f"{_esc(settings.quiet_hours)} (UTC+{settings.quiet_hours_tz_offset}, кроме HR, BigTech и ≥8/10)"
             if settings.quiet_hours.strip()
