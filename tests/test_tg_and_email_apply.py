@@ -324,7 +324,7 @@ async def test_runner_routes_tg_hh_email_and_dm_with_limits(tmp_path: Path) -> N
         patch("job_radar.pipeline.runner.apply_email_vacancy", email_mock),
         patch("job_radar.pipeline.runner.apply_telegram_dm", dm_mock),
     ):
-        stats = await run_scan_cycle(settings, profile, db, auto_apply_allowed=True)
+        stats = await run_scan_cycle(settings, profile, db, auto_apply_allowed=True, include_bigtech=False)
 
     assert hh_mock.await_count == 1
     assert hh_mock.await_args.args[0].url == "https://hh.ru/vacancy/111222"

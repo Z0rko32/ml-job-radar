@@ -105,6 +105,10 @@ class Settings(BaseSettings):
     quiet_hours: str = "23:00-08:00"
     quiet_hours_tz_offset: int = 3
 
+    # Direct BigTech RF career portals monitor (runs on rare interval to avoid WAF/captcha)
+    bigtech_portals_enabled: bool = True
+    bigtech_scan_interval_hours: int = 6
+
     @field_validator("tg_api_id", "tg_owner_id", mode="before")
     @classmethod
     def _empty_str_to_default(cls, value: object, info) -> object:

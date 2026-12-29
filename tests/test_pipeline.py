@@ -154,7 +154,7 @@ async def test_run_scan_cycle_isolates_errors_dedups_and_notifies(profile, tmp_p
     async def on_match(vid, scored):
         delivered.append((vid, scored.vacancy.title))
 
-    stats = await run_scan_cycle(settings, profile, db, on_match=on_match)
+    stats = await run_scan_cycle(settings, profile, db, on_match=on_match, include_bigtech=False)
     assert stats.collected == 2
     assert stats.new == 2
     assert stats.prefiltered == 1
@@ -164,7 +164,7 @@ async def test_run_scan_cycle_isolates_errors_dedups_and_notifies(profile, tmp_p
     assert delivered[0][1] == "Стажёр ML Engineer"
 
     # Second run with same vacancies should dedup everything
-    stats2 = await run_scan_cycle(settings, profile, db, on_match=on_match)
+    stats2 = await run_scan_cycle(settings, profile, db, on_match=on_match, include_bigtech=False)
     assert stats2.new == 0
     assert stats2.sent == 0
 
@@ -233,13 +233,13 @@ async def test_quiet_hours_defers_regular_and_delivers_urgent_then_flushes(
 
     # Night time: 01:00 MSK = 22:00 UTC
     night = datetime(2026, 12, 30, 22, 0, tzinfo=timezone.utc)
-    await run_scan_cycle(settings, profile, db, on_match=on_match, now_utc=night)
+    await run_scan_cycle(settings, profile, db, on_match=on_match, now_utc=night, include_bigtech=False)
     assert set(delivered) == {"21", "22"}
     assert len(db.get_pending_notifications()) == 1
     assert db.get_pending_notifications()[0]["external_id"] == "20"
 
     # Day time: 10:00 MSK = 07:00 UTC -> deferred regular vacancy arrives
     day = datetime(2026, 12, 30, 7, 0, tzinfo=timezone.utc)
-    await run_scan_cycle(settings, profile, db, on_match=on_match, now_utc=day)
+    await run_scan_cycle(settings, profile, db, on_match=on_match, now_utc=day, include_bigtech=False)
     assert "20" in delivered
     assert len(db.get_pending_notifications()) == 0

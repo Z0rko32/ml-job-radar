@@ -99,7 +99,7 @@ async def test_runner_auto_apply_respects_score_limit_and_captcha_stop(tmp_path,
         events.append(f"{scored.vacancy.external_id}:{outcome.status}")
 
     stats = await run_scan_cycle(
-        settings, profile, db, auto_apply_allowed=True, on_apply_event=on_apply
+        settings, profile, db, auto_apply_allowed=True, on_apply_event=on_apply, include_bigtech=False
     )
     # v1 applied -> waiting_reply, v2 hit captcha -> needs_manual & stops queue, v3 not attempted
     assert apply_mock.await_count == 2

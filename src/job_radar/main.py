@@ -11,6 +11,7 @@ import httpx
 from job_radar.applier.habr_playwright import login_habr_interactive
 from job_radar.applier.hh_playwright import login_hh_interactive
 from job_radar.bot.app import BotRuntimeState, create_bot_and_dispatcher
+from job_radar.collectors.bigtech import collect_bigtech_detailed
 from job_radar.collectors.habr import collect_habr
 from job_radar.collectors.hh import collect_hh
 from job_radar.collectors.telegram_ch import _parse_telethon_proxy, collect_telegram_web
@@ -43,6 +44,21 @@ async def _cmd_check_sources() -> int:
                     print(f"     - {sample.title} | {sample.company} | {sample.location} | {sample.url}")
             except Exception as exc:
                 print(f"[ERR] {name}: {exc}")
+
+        try:
+            bt_detailed = await collect_bigtech_detailed(client)
+            for bt_name, (bt_items, bt_err) in bt_detailed.items():
+                if bt_err:
+                    print(f"[ERR] BigTech {bt_name}: {bt_err}")
+                else:
+                    bt_passed = [v for v in bt_items if evaluate_vacancy(v, profile).passed]
+                    print(
+                        f"[OK] BigTech {bt_name}: collected={len(bt_items)}, passed_prefilter={len(bt_passed)}"
+                    )
+                    for sample in bt_passed[:2]:
+                        print(f"     - {sample.title} | {sample.location} | {sample.url}")
+        except Exception as exc:
+            print(f"[ERR] BigTech portals: {exc}")
 
     temp_db = JobDatabase(settings.db_path)
     temp_db.init()

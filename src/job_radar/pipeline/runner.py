@@ -4,6 +4,7 @@ import asyncio
 import logging
 import random
 import re
+import time
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 
@@ -15,6 +16,7 @@ from job_radar.applier.habr_playwright import apply_habr_vacancy
 from job_radar.applier.hh_playwright import apply_hh_vacancy
 from job_radar.applier.telegram_dm import apply_telegram_dm
 from job_radar.applier.yandex_forms import apply_yandex_form
+from job_radar.collectors.bigtech import collect_bigtech_portals
 from job_radar.collectors.habr import collect_habr
 from job_radar.collectors.hh import collect_hh, fetch_hh_vacancy_meta
 from job_radar.collectors.telegram_ch import collect_telegram, extract_apply_target
@@ -42,6 +44,7 @@ def _interleave_batches(batches: list[list[Vacancy]]) -> list[Vacancy]:
 
 
 _QUIET_HOURS_RE = re.compile(r"^\s*(\d{1,2}):(\d{2})\s*[-–]\s*(\d{1,2}):(\d{2})\s*$")
+_BIGTECH_CURSOR_KEY = "__bigtech_last_scan__"
 
 
 def is_in_quiet_hours(
@@ -87,6 +90,7 @@ async def run_scan_cycle(
     auto_apply_allowed: bool = False,
     on_apply_event: ApplyEventCallback | None = None,
     now_utc: datetime | None = None,
+    include_bigtech: bool | None = None,
 ) -> RunStats:
     stats = RunStats()
     batches: list[list[Vacancy]] = []
@@ -141,6 +145,27 @@ async def run_scan_cycle(
             except Exception as exc:
                 msg = f"{name}: {exc}"
                 logger.warning("Collector failed: %s", msg)
+                stats.errors.append(msg)
+
+        # Direct BigTech RF career portals (rare interval, default 6h)
+        now_ts = int((now_utc or datetime.now(timezone.utc)).timestamp()) if now_utc else int(time.time())
+        if include_bigtech is None:
+            last_bt_ts = db.get_channel_cursor(_BIGTECH_CURSOR_KEY)
+            interval_sec = max(1, settings.bigtech_scan_interval_hours) * 3600
+            should_scan_bt = settings.bigtech_portals_enabled and (now_ts - last_bt_ts >= interval_sec)
+        else:
+            should_scan_bt = include_bigtech
+
+        if should_scan_bt:
+            try:
+                bt_items, bt_errors = await collect_bigtech_portals(client)
+                batches.append(bt_items)
+                stats.errors.extend(bt_errors)
+                db.set_channel_cursor(_BIGTECH_CURSOR_KEY, now_ts)
+                logger.info("Collector bigtech returned %d items (%d errors)", len(bt_items), len(bt_errors))
+            except Exception as exc:
+                msg = f"bigtech: {exc}"
+                logger.warning("BigTech collector failed: %s", msg)
                 stats.errors.append(msg)
 
         raw_vacancies = _interleave_batches(batches)
@@ -237,6 +262,28 @@ async def run_scan_cycle(
                         stats.errors.append(f"notify:{vacancy_id}: {exc}")
                         continue
                 stats.sent += 1
+
+                # Direct BigTech portals are always manual_only (company SSO / contest / WAF)
+                if vacancy.source.startswith("bigtech:"):
+                    bt_outcome = ApplyOutcome(
+                        status="needs_manual",
+                        reason="Прямой портал БигТеха (требуется вход через ID компании / анкета / контест)",
+                        blocker_type="external_site",
+                        action_url=vacancy.url,
+                        manual_steps=[
+                            "Открыть вакансию на карьерном портале по кнопке ниже",
+                            "Войти через аккаунт компании (Яндекс ID / VK ID / Ozon / Avito)",
+                            "Заполнить анкету и вставить сопроводительное кнопкой «Письмо»",
+                        ],
+                    )
+                    db.mark_needs_manual(vacancy_id, bt_outcome.reason)
+                    stats.needs_manual += 1
+                    if on_apply_event is not None:
+                        try:
+                            await on_apply_event(vacancy_id, scored, bt_outcome)
+                        except Exception as exc:
+                            logger.warning("Failed sending BigTech manual event %d: %s", vacancy_id, exc)
+                    continue
 
                 # Safe routed auto-apply: HH, Habr, Email (SMTP + PDF), and TG DM (Telethon + PDF)
                 if vacancy.source == "hh":

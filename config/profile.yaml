@@ -59,6 +59,12 @@ telegram_channels:
   - "it_vakansii_jobs"
   - "devops_jobs_feed"
   - "it_jobs_data_science_ml"
+  - "young_and_yandex"
+  - "tinkoff_education"
+  - "vkeducation"
+  - "sbergraduate"
+  - "ozoncamp"
+  - "avitotech"
 
 telegram_bots:
   - "Работа и вакансии на hh.ru"
