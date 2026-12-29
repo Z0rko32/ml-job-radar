@@ -15,6 +15,7 @@ from job_radar.storage.db import JobDatabase
 
 def test_detect_hh_page_state():
     assert detect_hh_page_state('<img data-qa="account-captcha-picture"/>', "https://hh.ru/vacancy/1") == "captcha_or_auth"
+    assert detect_hh_page_state('<button data-qa="account-signup-submit">Продолжить</button>', "https://rostov.hh.ru/vacancy/1") == "captcha_or_auth"
     assert detect_hh_page_state("<html></html>", "https://hh.ru/account/login") == "captcha_or_auth"
     assert detect_hh_page_state("<html></html>", "https://company.example.com/apply") == "external_apply"
     assert detect_hh_page_state("<div>Вы откликнулись</div>", "https://hh.ru/vacancy/1") == "already_applied"
@@ -225,3 +226,28 @@ def test_deterministic_personal_answers_no_typos():
     assert _deterministic_personal_answer("Номер телефона для связи", profile, settings) == "+7 928 112-40-91"
     # Multi-field question should fall back to LLM with exact contacts in prompt
     assert _deterministic_personal_answer("Укажите ФИО, email и Telegram", profile, settings) is None
+
+
+def test_db_get_needs_manual_vacancies(tmp_path):
+    from job_radar.models import ScoredVacancy, Vacancy
+    from job_radar.storage.db import JobDatabase
+
+    db = JobDatabase(tmp_path / "manual.db")
+    db.init()
+    v1 = Vacancy(source="hh", external_id="1", title="ML Intern", url="https://hh.ru/vacancy/1")
+    v2 = Vacancy(source="hh", external_id="2", title="DS Junior", url="https://hh.ru/vacancy/2")
+    id1 = db.save_vacancy(
+        ScoredVacancy(vacancy=v1, score=8, summary=["A"], cover_letter="hi", llm_used=True),
+        status="sent",
+    )
+    id2 = db.save_vacancy(
+        ScoredVacancy(vacancy=v2, score=9, summary=["B"], cover_letter="hi", llm_used=True),
+        status="sent",
+    )
+    db.mark_needs_manual(id1, "Внешний сайт компании")
+    db.mark_applied(id2, mode="auto", status="waiting_reply")
+
+    rows = db.get_needs_manual_vacancies()
+    assert len(rows) == 1
+    assert rows[0]["id"] == id1
+    assert rows[0]["employer_reply_snippet"] == "Внешний сайт компании"

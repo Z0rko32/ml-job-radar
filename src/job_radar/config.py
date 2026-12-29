@@ -82,6 +82,12 @@ class Settings(BaseSettings):
     imap_password: str = ""
     imap_check_interval_minutes: int = 15
 
+    # Optional second read-only IMAP mailbox (Gmail App Password with 2FA)
+    gmail_imap_host: str = "imap.gmail.com"
+    gmail_imap_port: int = 993
+    gmail_imap_user: str = ""
+    gmail_imap_password: str = ""
+
     # Email SMTP auto-apply & PDF resume attachment
     resume_pdf_path: Path = Path("data/Radion_Knysh_ML_Resume.pdf")
     smtp_host: str = "smtp.yandex.ru"
@@ -109,6 +115,14 @@ class Settings(BaseSettings):
     @property
     def imap_enabled(self) -> bool:
         return bool(self.imap_user.strip() and self.imap_password.strip())
+
+    @property
+    def gmail_imap_enabled(self) -> bool:
+        return bool(self.gmail_imap_user.strip() and self.gmail_imap_password.strip())
+
+    @property
+    def any_imap_enabled(self) -> bool:
+        return self.imap_enabled or self.gmail_imap_enabled
 
 
 def load_settings(env_file: Path | None = None) -> Settings:

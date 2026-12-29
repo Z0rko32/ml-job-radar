@@ -16,7 +16,9 @@ _SCRIPT_STYLE_RE = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 _CAPTCHA_DOM_RE = re.compile(
-    r"(?:data-qa=\"account-captcha|class=\"[^\"]*hhcaptcha|ddos-guard|"
+    r"(?:data-qa=\"account-captcha|data-qa=\"account-signup-submit\"|"
+    r"data-qa=\"account-login-submit\"|data-qa=\"login-input-username\"|"
+    r"class=\"[^\"]*hhcaptcha|ddos-guard|"
     r"подтвердите,\s+что\s+вы\s+не\s+робот|подтвердите,\s+что\s+вы\s+человек)",
     re.IGNORECASE,
 )
@@ -245,48 +247,117 @@ async def apply_hh_vacancy(
                 html = await page.content()
                 state = detect_hh_page_state(html, page.url)
                 if state == "captcha_or_auth":
-                    return ApplyOutcome(status="captcha_or_auth", reason="HH запросил вход или капчу")
+                    return ApplyOutcome(
+                        status="captcha_or_auth",
+                        reason="HH запросил вход или капчу",
+                        blocker_type="captcha",
+                        action_url=vacancy.url,
+                    )
                 if state == "already_applied":
                     return ApplyOutcome(status="already_applied", reason="Отклик уже был отправлен ранее")
                 if state == "external_apply":
-                    return ApplyOutcome(status="needs_manual", reason="Внешний сайт работодателя")
+                    return ApplyOutcome(
+                        status="needs_manual",
+                        reason="Внешний сайт работодателя",
+                        blocker_type="external_site",
+                        action_url=page.url or vacancy.url,
+                        manual_steps=[
+                            "Открыть сайт компании по кнопке ниже",
+                            "Заполнить анкету работодателя и приложить резюме",
+                        ],
+                    )
 
-                # Verify user is actually logged in (presence of login button means session expired)
-                login_btn = page.locator('[data-qa="login"]')
+                # Verify user is actually logged in (presence of login button or anonymous footer means session expired)
+                login_btn = page.locator(
+                    '[data-qa="login"], [data-qa="footer_anonymousSearchByResume"]'
+                )
                 if await login_btn.count() > 0 and await login_btn.first.is_visible():
                     return ApplyOutcome(
                         status="captcha_or_auth",
                         reason="Сессия HH истекла — войди заново через `--login-hh`",
+                        blocker_type="auth",
+                        action_url=vacancy.url,
                     )
 
                 apply_btn = page.locator('[data-qa="vacancy-response-link-top"]').first
                 if await apply_btn.count() == 0:
-                    return ApplyOutcome(status="needs_manual", reason="Кнопка отклика не найдена на странице")
+                    return ApplyOutcome(
+                        status="needs_manual",
+                        reason="Кнопка отклика не найдена на странице",
+                        blocker_type="other",
+                        action_url=vacancy.url,
+                        manual_steps=[
+                            "Открыть вакансию на HH.ru по кнопке ниже",
+                            "Проверить, доступна ли подача отклика, и откликнуться вручную",
+                        ],
+                    )
 
                 href = await apply_btn.get_attribute("href") or ""
                 if href.startswith("http") and "hh.ru" not in href:
-                    return ApplyOutcome(status="needs_manual", reason="Отклик ведёт на внешний сайт компании")
+                    return ApplyOutcome(
+                        status="needs_manual",
+                        reason="Отклик ведёт на внешний сайт компании",
+                        blocker_type="external_site",
+                        action_url=href,
+                        manual_steps=[
+                            "Открыть сайт компании по кнопке ниже",
+                            "Заполнить анкету работодателя и приложить резюме",
+                        ],
+                    )
 
                 await apply_btn.click()
                 await page.wait_for_timeout(2000)
+
+                # Confirm HH "vacancy in another city" relocation warning for remote roles
+                reloc_btn = page.locator('[data-qa="relocation-warning-confirm"]').first
+                if await reloc_btn.count() > 0 and await reloc_btn.is_visible():
+                    await reloc_btn.click()
+                    await page.wait_for_timeout(1500)
 
                 # Re-check page state after clicking Apply (could redirect to login, test, or questions)
                 after_html = await page.content()
                 after_state = detect_hh_page_state(after_html, page.url)
                 if after_state == "captcha_or_auth":
-                    return ApplyOutcome(status="captcha_or_auth", reason="HH запросил вход или капчу на форме")
+                    return ApplyOutcome(
+                        status="captcha_or_auth",
+                        reason="HH запросил вход или капчу на форме",
+                        blocker_type="captcha",
+                        action_url=vacancy.url,
+                    )
                 if after_state == "external_apply":
-                    return ApplyOutcome(status="needs_manual", reason="Редирект на внешний сайт компании")
+                    return ApplyOutcome(
+                        status="needs_manual",
+                        reason="Редирект на внешний сайт компании",
+                        blocker_type="external_site",
+                        action_url=page.url or vacancy.url,
+                        manual_steps=[
+                            "Открыть сайт компании по кнопке ниже",
+                            "Заполнить анкету работодателя и приложить резюме",
+                        ],
+                    )
 
                 # Automatically answer employer screening questions via local LLM when possible
                 q_ok, q_answered, q_fail_reason = await _fill_hh_screening_questions(
                     page, vacancy, profile, settings
                 )
                 if not q_ok:
+                    fail_text = (
+                        q_fail_reason
+                        or "Сложный тест/загрузка файла или не удалось ответить на вопросы формы"
+                    )
+                    blocker = "test_task" if "тест" in fail_text.lower() else (
+                        "file_upload" if "файл" in fail_text.lower() else "extra_fields"
+                    )
                     return ApplyOutcome(
                         status="needs_manual",
-                        reason=q_fail_reason
-                        or "Сложный тест/загрузка файла или не удалось ответить на вопросы формы",
+                        reason=fail_text,
+                        blocker_type=blocker,
+                        action_url=vacancy.url,
+                        manual_steps=[
+                            "Открыть вакансию на HH.ru",
+                            "Заполнить анкету/тестовое вручную",
+                            "Скопировать сопроводительное кнопкой «Письмо»",
+                        ],
                     )
 
                 # Check if cover letter popup is open
@@ -332,7 +403,17 @@ async def apply_hh_vacancy(
                                 logger.debug("Post-apply HH cover letter skipped: %r", exc)
                         note = "с письмом" if letter_attached else "без поля письма"
                         return ApplyOutcome(status="applied", reason=f"Отклик отправлен в 1 клик ({note})")
-                    return ApplyOutcome(status="needs_manual", reason="Нестандартная форма отклика HH")
+                    return ApplyOutcome(
+                        status="needs_manual",
+                        reason="Нестандартная форма отклика HH",
+                        blocker_type="extra_fields",
+                        action_url=vacancy.url,
+                        manual_steps=[
+                            "Открыть вакансию на HH.ru",
+                            "Заполнить форму отклика вручную",
+                            "Скопировать сопроводительное кнопкой «Письмо»",
+                        ],
+                    )
 
                 q_note = f" (ответил на {q_answered} вопр.)" if q_answered else ""
                 if settings.auto_apply_dry_run:

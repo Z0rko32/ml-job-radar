@@ -43,6 +43,19 @@ class ApplyOutcome(BaseModel):
         "error",
     ]
     reason: str = ""
+    blocker_type: Literal[
+        "",
+        "captcha",
+        "auth",
+        "external_site",
+        "test_task",
+        "extra_fields",
+        "file_upload",
+        "phishing",
+        "other",
+    ] = ""
+    action_url: str = ""
+    manual_steps: list[str] = Field(default_factory=list)
 
 
 class EmailEvent(BaseModel):
@@ -50,6 +63,9 @@ class EmailEvent(BaseModel):
     sender: str
     subject: str
     snippet: str = ""
+    full_body: str = ""
+    mailbox: str = ""
+    email_rowid: int | None = None
     category: Literal["interview", "test_task", "reply", "rejection", "other"] = "other"
     matched_vacancy_id: int | None = None
     matched_company: str = ""

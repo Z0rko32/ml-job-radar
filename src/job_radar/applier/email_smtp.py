@@ -39,6 +39,12 @@ async def apply_email_vacancy(
         return ApplyOutcome(
             status="needs_manual",
             reason="Почта (IMAP_USER/IMAP_PASSWORD) не настроена — отправь письмо вручную",
+            blocker_type="other",
+            action_url=vacancy.url,
+            manual_steps=[
+                f"Отправить письмо вручную на {email_to}",
+                "Прикрепить PDF-резюме и сопроводительное",
+            ],
         )
 
     if settings.auto_apply_dry_run:
@@ -88,7 +94,16 @@ async def apply_email_vacancy(
         return ApplyOutcome(status="captcha_or_auth", reason=f"Ошибка авторизации SMTP: {exc}")
     except Exception as exc:
         logger.warning("SMTP send failed for %s: %s", email_to, exc)
-        return ApplyOutcome(status="needs_manual", reason=f"Ошибка отправки email ({email_to}): {exc}")
+        return ApplyOutcome(
+            status="needs_manual",
+            reason=f"Ошибка отправки email ({email_to}): {exc}",
+            blocker_type="other",
+            action_url=vacancy.url,
+            manual_steps=[
+                f"Отправить письмо вручную на {email_to}",
+                "Прикрепить PDF-резюме и сопроводительное",
+            ],
+        )
 
 
 async def send_custom_email(
@@ -118,6 +133,11 @@ async def send_custom_email(
         return ApplyOutcome(
             status="needs_manual",
             reason="Почта (IMAP_USER/IMAP_PASSWORD) не настроена — отправь письмо вручную",
+            blocker_type="other",
+            manual_steps=[
+                f"Отправить письмо вручную на {email_to}",
+                "Прикрепить PDF-резюме и сопроводительное",
+            ],
         )
 
     msg = EmailMessage()
@@ -165,4 +185,12 @@ async def send_custom_email(
         return ApplyOutcome(status="captcha_or_auth", reason=f"Ошибка авторизации SMTP: {exc}")
     except Exception as exc:
         logger.warning("SMTP send failed for %s: %s", email_to, exc)
-        return ApplyOutcome(status="needs_manual", reason=f"Ошибка отправки email ({email_to}): {exc}")
+        return ApplyOutcome(
+            status="needs_manual",
+            reason=f"Ошибка отправки email ({email_to}): {exc}",
+            blocker_type="other",
+            manual_steps=[
+                f"Отправить письмо вручную на {email_to}",
+                "Прикрепить PDF-резюме и сопроводительное",
+            ],
+        )

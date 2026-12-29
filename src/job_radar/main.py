@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import logging
 import sys
+import time
 
 import httpx
 
@@ -53,7 +54,10 @@ async def _cmd_check_sources() -> int:
             print(f"     - {sample.title} | {sample.source} | {sample.url}")
     except Exception as exc:
         print(f"[ERR] Telegram web (t.me/s): {exc}")
-    print(f"[INFO] Telethon mode: {settings.telethon_enabled} | IMAP enabled: {settings.imap_enabled}")
+    print(
+        f"[INFO] Telethon mode: {settings.telethon_enabled} | "
+        f"IMAP Yandex: {settings.imap_enabled} | Gmail IMAP: {settings.gmail_imap_enabled}"
+    )
     return 0
 
 
@@ -122,6 +126,14 @@ async def _scheduler_loop(
     interval = max(5, settings.scan_interval_minutes) * 60
     while True:
         if not runtime.paused:
+            if (
+                not runtime.auto_apply_enabled
+                and runtime.auto_apply_resume_at is not None
+                and time.time() >= runtime.auto_apply_resume_at
+            ):
+                runtime.auto_apply_enabled = True
+                runtime.auto_apply_resume_at = None
+                logger.info("Auto-apply cooldown elapsed; re-enabling automatic applies")
             async with runtime.scan_lock:
                 try:
                     stats = await run_scan_cycle(
@@ -147,10 +159,39 @@ async def _scheduler_loop(
         await asyncio.sleep(interval)
 
 
+async def _session_keepalive_loop(settings, runtime: BotRuntimeState) -> None:
+    """Quietly refresh HH/Habr cookies every 6h so persistent sessions don't expire from idleness."""
+    from playwright.async_api import async_playwright
+    from job_radar.applier.hh_playwright import _launch_browser_context
+
+    interval = 6 * 3600
+    await asyncio.sleep(interval)
+    while True:
+        if settings.hh_profile_dir.exists() and not runtime.paused:
+            async with runtime.scan_lock:
+                try:
+                    async with async_playwright() as pw:
+                        ctx = await _launch_browser_context(pw, settings, headless=True)
+                        try:
+                            page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+                            for url in ("https://hh.ru/", "https://career.habr.com/"):
+                                try:
+                                    await page.goto(url, wait_until="domcontentloaded", timeout=20_000)
+                                    await page.wait_for_timeout(1200)
+                                except Exception:
+                                    pass
+                        finally:
+                            await ctx.close()
+                    logger.info("Session keep-alive refreshed HH/Habr cookies")
+                except Exception as exc:
+                    logger.debug("Session keep-alive skipped: %r", exc)
+        await asyncio.sleep(interval)
+
+
 async def _email_tracker_loop(settings, db: JobDatabase, send_email_event) -> None:
     interval = max(5, settings.imap_check_interval_minutes) * 60
     while True:
-        if settings.imap_enabled:
+        if settings.any_imap_enabled:
             try:
                 events = await check_email_replies(settings, db)
                 for ev in events:
@@ -183,12 +224,14 @@ async def _cmd_run() -> int:
     email_task = asyncio.create_task(
         _email_tracker_loop(settings, db, send_email_event)
     )
+    keepalive_task = asyncio.create_task(_session_keepalive_loop(settings, runtime))
     try:
         logger.info("Starting ML Job Radar bot (owner=%d)", settings.tg_owner_id)
         await dp.start_polling(bot)
     finally:
         scheduler_task.cancel()
         email_task.cancel()
+        keepalive_task.cancel()
         await bot.session.close()
     return 0
 

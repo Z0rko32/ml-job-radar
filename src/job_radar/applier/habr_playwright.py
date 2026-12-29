@@ -82,35 +82,83 @@ async def apply_habr_vacancy(
 
                 state = detect_habr_page_state(await page.content(), page.url)
                 if state == "captcha_or_auth":
-                    return ApplyOutcome(status="captcha_or_auth", reason="Habr запросил вход или капчу")
+                    return ApplyOutcome(
+                        status="captcha_or_auth",
+                        reason="Habr запросил вход или капчу",
+                        blocker_type="captcha",
+                        action_url=vacancy.url,
+                    )
                 if state == "already_applied":
                     return ApplyOutcome(status="already_applied", reason="Отклик на Habr уже был отправлен")
                 if state == "external_apply":
-                    return ApplyOutcome(status="needs_manual", reason="Внешний сайт работодателя")
+                    return ApplyOutcome(
+                        status="needs_manual",
+                        reason="Внешний сайт работодателя",
+                        blocker_type="external_site",
+                        action_url=page.url or vacancy.url,
+                        manual_steps=[
+                            "Открыть внешний сайт компании",
+                            "Отправить отклик и резюме вручную",
+                        ],
+                    )
 
                 login_link = page.locator('a[href*="/users/auth/habrid"]').first
                 if await login_link.count() > 0 and await login_link.is_visible():
                     return ApplyOutcome(
                         status="captcha_or_auth",
                         reason="Не выполнен вход в Habr Career — запусти `--login-habr`",
+                        blocker_type="auth",
+                        action_url=vacancy.url,
                     )
 
                 apply_btn = page.locator('button:has-text("Откликнуться"), a:has-text("Откликнуться")').first
                 if await apply_btn.count() == 0:
-                    return ApplyOutcome(status="needs_manual", reason="Кнопка отклика на Habr не найдена")
+                    return ApplyOutcome(
+                        status="needs_manual",
+                        reason="Кнопка отклика на Habr не найдена",
+                        blocker_type="extra_fields",
+                        action_url=vacancy.url,
+                        manual_steps=[
+                            "Открыть вакансию на Хабр Карьере",
+                            "Откликнуться вручную с сопроводительным",
+                        ],
+                    )
 
                 href = await apply_btn.get_attribute("href") or ""
                 if href.startswith("http") and "career.habr.com" not in href:
-                    return ApplyOutcome(status="needs_manual", reason="Отклик ведёт на внешний сайт компании")
+                    return ApplyOutcome(
+                        status="needs_manual",
+                        reason="Отклик ведёт на внешний сайт компании",
+                        blocker_type="external_site",
+                        action_url=href,
+                        manual_steps=[
+                            "Открыть внешний сайт компании",
+                            "Отправить отклик и резюме вручную",
+                        ],
+                    )
 
                 await apply_btn.click()
                 await page.wait_for_timeout(1500)
 
                 after_state = detect_habr_page_state(await page.content(), page.url)
                 if after_state == "captcha_or_auth":
-                    return ApplyOutcome(status="captcha_or_auth", reason="Habr запросил вход на форме")
+                    return ApplyOutcome(
+                        status="captcha_or_auth",
+                        reason="Habr запросил вход на форме",
+                        blocker_type="auth",
+                        action_url=vacancy.url,
+                    )
                 if after_state == "external_apply":
-                    return ApplyOutcome(status="needs_manual", reason="Редирект на внешний сайт компании")
+                    return ApplyOutcome(
+                        status="needs_manual",
+                        reason="Редирект на внешний сайт компании",
+                        blocker_type="external_site",
+                        action_url=page.url or vacancy.url,
+                        manual_steps=[
+                            "Открыть внешний сайт компании",
+                            "Отправить отклик и резюме вручную",
+                        ],
+                    )
 
                 letter_box = page.locator("textarea").first
                 if cover_letter and await letter_box.count() > 0 and await letter_box.is_visible():
@@ -120,7 +168,16 @@ async def apply_habr_vacancy(
                 if await submit_btn.count() == 0 or not await submit_btn.is_visible():
                     if detect_habr_page_state(await page.content(), page.url) == "already_applied":
                         return ApplyOutcome(status="applied", reason="Отклик на Habr отправлен")
-                    return ApplyOutcome(status="needs_manual", reason="Нестандартная форма отклика Habr")
+                    return ApplyOutcome(
+                        status="needs_manual",
+                        reason="Нестандартная форма отклика Habr",
+                        blocker_type="extra_fields",
+                        action_url=vacancy.url,
+                        manual_steps=[
+                            "Открыть вакансию на Хабр Карьере",
+                            "Откликнуться вручную с сопроводительным",
+                        ],
+                    )
 
                 if settings.auto_apply_dry_run:
                     return ApplyOutcome(

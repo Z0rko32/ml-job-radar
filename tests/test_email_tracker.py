@@ -109,3 +109,151 @@ def test_extract_body_strips_hh_braille_preheader():
     cleaned = _extract_body_text(msg)
     assert "\u2800" not in cleaned
     assert cleaned.startswith("Приглашаем вас на собеседование")
+
+
+def test_extract_body_html_strips_style_script_and_keeps_paragraphs():
+    msg = EmailMessage()
+    msg.set_content(
+        "<html><head><title>HH</title><style>.x { color: red; }</style></head>"
+        "<body><script>alert(1)</script><p>Здравствуйте!</p>"
+        "<p>Приглашаем вас на собеседование.<br>Ссылка: https://zoom.us/j/123</p></body></html>",
+        subtype="html",
+        charset="utf-8",
+    )
+    cleaned = _extract_body_text(msg)
+    assert "color: red" not in cleaned
+    assert "alert(1)" not in cleaned
+    assert "HH" not in cleaned
+    assert "Здравствуйте!\nПриглашаем вас на собеседование.\nСсылка: https://zoom.us/j/123" == cleaned
+
+
+def test_extract_body_prefers_html_when_plain_is_stub():
+    msg = EmailMessage()
+    msg.set_content("Включите HTML, чтобы прочитать письмо.", charset="utf-8")
+    msg.add_alternative(
+        "<html><body><p>Приглашаем вас на техническое интервью по позиции ML Intern.</p>"
+        "<p>Время: завтра в 15:00 по МСК, встреча в Яндекс Телемост.</p></body></html>",
+        subtype="html",
+    )
+    cleaned = _extract_body_text(msg)
+    assert "техническое интервью" in cleaned
+    assert "Яндекс Телемост" in cleaned
+
+
+def test_classify_email_does_not_truncate_at_350_and_cuts_cleanly():
+    waiting = []
+    # ~1200 chars: should NOT be truncated at 350 or at all
+    body_mid = ("Приглашаем вас на собеседование по стажировке ML. " * 24).strip()
+    assert len(body_mid) > 1000
+    ev_mid = classify_email("u10", "hr@company.ru", "Приглашение на интервью", body_mid, waiting)
+    assert ev_mid is not None
+    assert len(ev_mid.snippet) == len(body_mid)
+    assert ev_mid.full_body == body_mid
+
+    # > 3000 chars: snippet should cut cleanly at boundary <= 2403 with "...", full_body intact
+    body_long = "\n\n".join(
+        f"Абзац {i}: Приглашаем вас на собеседование и просим подтвердить удобное время созвона."
+        for i in range(40)
+    )
+    assert len(body_long) > 3000
+    ev_long = classify_email("u11", "hr@company.ru", "Приглашение на интервью", body_long, waiting)
+    assert ev_long is not None
+    assert ev_long.snippet.endswith("...")
+    assert 1800 <= len(ev_long.snippet) <= 2405
+    assert ev_long.full_body == body_long
+
+
+def test_db_stores_and_reads_full_email_body(tmp_path):
+    db = JobDatabase(tmp_path / "test.db")
+    db.init()
+    full_text = "Длинное письмо от HR.\n" + ("Детали встречи. " * 200)
+    rowid = db.mark_email_processed(
+        "yandex:99",
+        "hr@example.ru",
+        "Приглашение на созвон",
+        "interview",
+        None,
+        body_text=full_text,
+    )
+    assert rowid > 0
+    # Idempotent repeat returns same rowid
+    rowid2 = db.mark_email_processed(
+        "yandex:99",
+        "hr@example.ru",
+        "Приглашение на созвон",
+        "interview",
+        None,
+        body_text="other",
+    )
+    assert rowid2 == rowid
+    stored = db.get_processed_email_by_rowid(rowid)
+    assert stored is not None
+    assert stored["body_text"] == full_text
+    assert stored["subject"] == "Приглашение на созвон"
+
+
+async def test_check_email_replies_multi_mailbox_isolates_errors(tmp_path, monkeypatch):
+    import job_radar.trackers.email_imap as email_imap_mod
+    from job_radar.config import Settings
+    from job_radar.models import EmailEvent
+
+    db = JobDatabase(tmp_path / "test.db")
+    db.init()
+    settings = Settings(
+        _env_file=None,
+        imap_user="user@yandex.ru",
+        imap_password="ya-app-password",
+        gmail_imap_user="user@gmail.com",
+        gmail_imap_password="gm-app-password",
+    )
+    called_labels = []
+
+    def fake_fetch(host, port, user, password, label, db_arg, lookback_days=3):
+        called_labels.append((label, host, user))
+        if label == "Gmail":
+            raise RuntimeError("Gmail temporary timeout")
+        return [
+            EmailEvent(
+                uid=f"{user}:1",
+                sender="hr@yandex.ru",
+                subject="Приглашение",
+                snippet="Ждём на интервью",
+                full_body="Ждём на интервью",
+                mailbox=label,
+                email_rowid=1,
+                category="interview",
+            )
+        ]
+
+    monkeypatch.setattr(email_imap_mod, "_fetch_mailbox_emails_sync", fake_fetch)
+    events = await email_imap_mod.check_email_replies(settings, db)
+    assert len(called_labels) == 2
+    assert {c[0] for c in called_labels} == {"Яндекс", "Gmail"}
+    assert len(events) == 1
+    assert events[0].mailbox == "Яндекс"
+
+
+async def test_check_email_replies_skips_unconfigured_gmail(tmp_path, monkeypatch):
+    import job_radar.trackers.email_imap as email_imap_mod
+    from job_radar.config import Settings
+
+    db = JobDatabase(tmp_path / "test.db")
+    db.init()
+    settings = Settings(
+        _env_file=None,
+        imap_user="user@yandex.ru",
+        imap_password="ya-app-password",
+    )
+    assert settings.imap_enabled is True
+    assert settings.gmail_imap_enabled is False
+    assert settings.any_imap_enabled is True
+
+    called = []
+
+    def fake_fetch(host, port, user, password, label, db_arg, lookback_days=3):
+        called.append(label)
+        return []
+
+    monkeypatch.setattr(email_imap_mod, "_fetch_mailbox_emails_sync", fake_fetch)
+    await email_imap_mod.check_email_replies(settings, db)
+    assert called == ["Яндекс"]

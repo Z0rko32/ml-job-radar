@@ -59,6 +59,29 @@ def _decode_mime_header(raw: str | None) -> str:
     return " ".join(parts).strip()
 
 
+_PLAIN_STUB_RE = re.compile(
+    r"(?:включите\s+html|view\s+this\s+email\s+in\s+your\s+browser|open\s+in\s+browser|не\s+поддерживает\s+html)",
+    re.IGNORECASE,
+)
+
+
+def _clean_html_to_text(raw_html: str) -> str:
+    soup = BeautifulSoup(raw_html, "html.parser")
+    for tag in soup.find_all(["script", "style", "head", "noscript", "title"]):
+        tag.decompose()
+    return soup.get_text("\n", strip=True)
+
+
+def _normalize_email_text(raw: str) -> str:
+    text = re.sub(r"[\u2800\u200b\u200c\u200d\ufeff\u00ad\u034f\u00a0]+", " ", raw or "")
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    cleaned_lines = [re.sub(r"[ \t]+", " ", line).strip() for line in text.split("\n")]
+    text = "\n".join(cleaned_lines)
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    text = re.sub(r"^(?:Письмо\s+Сообщение\s+в\s+письме\s*)+", "", text, flags=re.IGNORECASE)
+    return text.strip()
+
+
 def _extract_body_text(msg: Message) -> str:
     plain_parts: list[str] = []
     html_parts: list[str] = []
@@ -87,17 +110,36 @@ def _extract_body_text(msg: Message) -> str:
             else:
                 plain_parts.append(decoded)
 
-    if plain_parts:
-        text = "\n".join(plain_parts)
-    elif html_parts:
-        text = BeautifulSoup("\n".join(html_parts), "html.parser").get_text(" ", strip=True)
-    else:
-        text = ""
-    # Strip invisible email preheader spacers (e.g. HH.ru Braille blanks \u2800, zero-width chars)
-    text = re.sub(r"[\u2800\u200b\u200c\u200d\ufeff\u00ad\u034f\u00a0]+", " ", text)
-    text = re.sub(r"\s+", " ", text).strip()
-    text = re.sub(r"^(?:Письмо\s+Сообщение\s+в\s+письме\s*)+", "", text, flags=re.IGNORECASE)
-    return text.strip()
+    plain_text = _normalize_email_text("\n\n".join(plain_parts)) if plain_parts else ""
+    html_text = (
+        _normalize_email_text(_clean_html_to_text("\n".join(html_parts))) if html_parts else ""
+    )
+
+    if plain_text and html_text:
+        if (
+            len(plain_text) < 80 or _PLAIN_STUB_RE.search(plain_text)
+        ) and len(html_text) > len(plain_text):
+            return html_text
+        return plain_text
+    if plain_text:
+        return plain_text
+    if html_text:
+        return html_text
+    return ""
+
+
+def _make_email_snippet(body: str, max_len: int = 2400) -> str:
+    text = (body or "").strip()
+    if len(text) <= max_len:
+        return text
+    min_cut = int(max_len * 0.75)
+    window = text[:max_len]
+    for sep in ("\n\n", "\n", ". ", " "):
+        idx = window.rfind(sep)
+        if idx >= min_cut:
+            end = idx + 1 if sep == ". " else idx
+            return text[:end].rstrip() + "..."
+    return window.rstrip() + "..."
 
 
 def _match_vacancy(full_text: str, waiting_vacancies: list[dict]) -> dict | None:
@@ -150,12 +192,13 @@ def classify_email(
     else:
         return None
 
-    snippet = body[:350].strip()
+    snippet = _make_email_snippet(body, max_len=2400)
     return EmailEvent(
         uid=uid,
         sender=sender,
         subject=subject,
         snippet=snippet,
+        full_body=(body or "").strip(),
         category=category,
         matched_vacancy_id=int(matched["id"]) if matched else None,
         matched_company=(matched.get("company") or "") if matched else "",
@@ -163,13 +206,21 @@ def classify_email(
     )
 
 
-def _fetch_recent_emails_sync(settings: Settings, db: JobDatabase, lookback_days: int = 3) -> list[EmailEvent]:
+def _fetch_mailbox_emails_sync(
+    host: str,
+    port: int,
+    user: str,
+    password: str,
+    mailbox_label: str,
+    db: JobDatabase,
+    lookback_days: int = 3,
+) -> list[EmailEvent]:
     events: list[EmailEvent] = []
     waiting = db.get_waiting_vacancies()
     since_str = (datetime.now(timezone.utc) - timedelta(days=lookback_days)).strftime("%d-%b-%Y")
 
-    with imaplib.IMAP4_SSL(settings.imap_host, settings.imap_port) as imap:
-        imap.login(settings.imap_user, settings.imap_password)
+    with imaplib.IMAP4_SSL(host, port) as imap:
+        imap.login(user, password)
         # Strictly read-only: never marks emails as read or modifies mailbox
         imap.select("INBOX", readonly=True)
         status, data = imap.uid("search", None, f'(SINCE "{since_str}")')
@@ -179,7 +230,7 @@ def _fetch_recent_emails_sync(settings: Settings, db: JobDatabase, lookback_days
         uids = data[0].decode("ascii", errors="ignore").split()
         # Process newest 50 messages max per cycle
         for raw_uid in uids[-50:]:
-            uid_key = f"{settings.imap_user}:{raw_uid}"
+            uid_key = f"{user}:{raw_uid}"
             if db.is_email_processed(uid_key):
                 continue
 
@@ -194,12 +245,19 @@ def _fetch_recent_emails_sync(settings: Settings, db: JobDatabase, lookback_days
 
             event = classify_email(uid_key, sender, subject, body, waiting)
             if event is None:
-                db.mark_email_processed(uid_key, sender, subject, "ignored", None)
+                db.mark_email_processed(uid_key, sender, subject, "ignored", None, body_text="")
                 continue
 
-            db.mark_email_processed(
-                uid_key, sender, subject, event.category, event.matched_vacancy_id
+            rowid = db.mark_email_processed(
+                uid_key,
+                sender,
+                subject,
+                event.category,
+                event.matched_vacancy_id,
+                body_text=body,
             )
+            event.mailbox = mailbox_label
+            event.email_rowid = rowid or None
             if event.matched_vacancy_id is not None:
                 status_map = {
                     "interview": "interview",
@@ -219,11 +277,33 @@ def _fetch_recent_emails_sync(settings: Settings, db: JobDatabase, lookback_days
 
 
 async def check_email_replies(settings: Settings, db: JobDatabase) -> list[EmailEvent]:
-    """Async wrapper around read-only IMAP check."""
-    if not settings.imap_enabled:
+    """Async wrapper around read-only multi-mailbox IMAP check (Yandex + optional Gmail)."""
+    mailboxes: list[tuple[str, int, str, str, str]] = []
+    if settings.imap_enabled:
+        label = "Яндекс" if "yandex" in settings.imap_host.lower() else settings.imap_host
+        mailboxes.append(
+            (settings.imap_host, settings.imap_port, settings.imap_user, settings.imap_password, label)
+        )
+    if settings.gmail_imap_enabled:
+        mailboxes.append(
+            (
+                settings.gmail_imap_host,
+                settings.gmail_imap_port,
+                settings.gmail_imap_user,
+                settings.gmail_imap_password,
+                "Gmail",
+            )
+        )
+    if not mailboxes:
         return []
-    try:
-        return await asyncio.to_thread(_fetch_recent_emails_sync, settings, db)
-    except Exception as exc:
-        logger.warning("IMAP reply check failed: %r", exc)
-        return []
+
+    all_events: list[EmailEvent] = []
+    for host, port, user, password, label in mailboxes:
+        try:
+            events = await asyncio.to_thread(
+                _fetch_mailbox_emails_sync, host, port, user, password, label, db
+            )
+            all_events.extend(events)
+        except Exception as exc:
+            logger.warning("IMAP reply check failed for %s (%s): %r", label, user, exc)
+    return all_events

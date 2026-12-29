@@ -64,16 +64,39 @@ async def apply_google_form(
                 body_text = await page.locator("body").inner_text()
                 phish_reason = detect_phishing_form(body_text)
                 if phish_reason:
-                    return ApplyOutcome(status="needs_manual", reason=phish_reason)
+                    return ApplyOutcome(
+                        status="needs_manual",
+                        reason=phish_reason,
+                        blocker_type="phishing",
+                        action_url=url,
+                        manual_steps=[
+                            "Проверить форму на фишинг — не вводить паспорт/карты/коды",
+                        ],
+                    )
 
                 items = page.locator('[role="listitem"]')
                 count = await items.count()
                 if count == 0:
-                    return ApplyOutcome(status="needs_manual", reason="Не удалось распознать поля Google Form")
+                    return ApplyOutcome(
+                        status="needs_manual",
+                        reason="Не удалось распознать поля Google Form",
+                        blocker_type="extra_fields",
+                        action_url=url,
+                        manual_steps=[
+                            "Открыть Google Form по кнопке ниже",
+                            "Дозаполнить обязательные поля и нажать «Отправить»",
+                        ],
+                    )
                 if count > 20:
                     return ApplyOutcome(
                         status="needs_manual",
                         reason=f"Слишком большая Google Form ({count} вопросов, лимит 20)",
+                        blocker_type="extra_fields",
+                        action_url=url,
+                        manual_steps=[
+                            "Открыть Google Form по кнопке ниже",
+                            "Дозаполнить обязательные поля и нажать «Отправить»",
+                        ],
                     )
 
                 answered = 0
@@ -105,6 +128,12 @@ async def apply_google_form(
                                 return ApplyOutcome(
                                     status="needs_manual",
                                     reason=f"Google Form: не удалось выбрать вариант на вопрос #{i + 1}",
+                                    blocker_type="extra_fields",
+                                    action_url=url,
+                                    manual_steps=[
+                                        "Открыть Google Form по кнопке ниже",
+                                        "Дозаполнить обязательные поля и нажать «Отправить»",
+                                    ],
                                 )
                             await radios.nth(choice).click()
                             answered += 1
@@ -123,6 +152,12 @@ async def apply_google_form(
                                 return ApplyOutcome(
                                     status="needs_manual",
                                     reason=f"Google Form: не удалось отметить checkbox #{i + 1}",
+                                    blocker_type="extra_fields",
+                                    action_url=url,
+                                    manual_steps=[
+                                        "Открыть Google Form по кнопке ниже",
+                                        "Дозаполнить обязательные поля и нажать «Отправить»",
+                                    ],
                                 )
                             await checkboxes.nth(choice).click()
                             answered += 1
@@ -134,18 +169,42 @@ async def apply_google_form(
                                 return ApplyOutcome(
                                     status="needs_manual",
                                     reason=f"Google Form: не удалось ответить на вопрос #{i + 1}",
+                                    blocker_type="extra_fields",
+                                    action_url=url,
+                                    manual_steps=[
+                                        "Открыть Google Form по кнопке ниже",
+                                        "Дозаполнить обязательные поля и нажать «Отправить»",
+                                    ],
                                 )
                             await text_inputs.first.fill(ans)
                             answered += 1
 
                 if answered == 0:
-                    return ApplyOutcome(status="needs_manual", reason="Google Form: поля не заполнены")
+                    return ApplyOutcome(
+                        status="needs_manual",
+                        reason="Google Form: поля не заполнены",
+                        blocker_type="extra_fields",
+                        action_url=url,
+                        manual_steps=[
+                            "Открыть Google Form по кнопке ниже",
+                            "Дозаполнить обязательные поля и нажать «Отправить»",
+                        ],
+                    )
 
                 submit_btn = page.locator(
                     '[role="button"]:has-text("Отправить"), [role="button"]:has-text("Submit")'
                 ).first
                 if await submit_btn.count() == 0:
-                    return ApplyOutcome(status="needs_manual", reason="Google Form: кнопка Отправить не найдена")
+                    return ApplyOutcome(
+                        status="needs_manual",
+                        reason="Google Form: кнопка Отправить не найдена",
+                        blocker_type="extra_fields",
+                        action_url=url,
+                        manual_steps=[
+                            "Открыть Google Form по кнопке ниже",
+                            "Дозаполнить обязательные поля и нажать «Отправить»",
+                        ],
+                    )
 
                 await submit_btn.click()
                 await page.wait_for_timeout(2000)
@@ -159,9 +218,24 @@ async def apply_google_form(
                 return ApplyOutcome(
                     status="needs_manual",
                     reason=f"Google Form: не подтверждена отправка после {answered} ответов",
+                    blocker_type="extra_fields",
+                    action_url=url,
+                    manual_steps=[
+                        "Открыть Google Form по кнопке ниже",
+                        "Дозаполнить обязательные поля и нажать «Отправить»",
+                    ],
                 )
             finally:
                 await ctx.close()
     except Exception as exc:
         logger.warning("Google Form auto-apply error for %s: %r", url, exc)
-        return ApplyOutcome(status="needs_manual", reason=f"Ошибка Google Form: {exc}")
+        return ApplyOutcome(
+            status="needs_manual",
+            reason=f"Ошибка Google Form: {exc}",
+            blocker_type="other",
+            action_url=url,
+            manual_steps=[
+                "Открыть Google Form по кнопке ниже",
+                "Дозаполнить обязательные поля и нажать «Отправить»",
+            ],
+        )

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import html
 import logging
+import time
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
@@ -63,6 +64,32 @@ def format_vacancy_card(vacancy_id: int, scored: ScoredVacancy) -> str:
     return text
 
 
+def _split_text_chunks(text: str, chunk_size: int = 3800) -> list[str]:
+    clean = (text or "").strip()
+    if not clean:
+        return []
+    chunks: list[str] = []
+    pos = 0
+    total = len(clean)
+    while pos < total:
+        end = min(pos + chunk_size, total)
+        if end < total:
+            min_cut = pos + int(chunk_size * 0.7)
+            cut = -1
+            for sep in ("\n\n", "\n", ". ", " "):
+                idx = clean.rfind(sep, min_cut, end)
+                if idx != -1:
+                    cut = idx + 1 if sep == ". " else idx
+                    break
+            if cut != -1:
+                end = cut
+        piece = clean[pos:end].strip()
+        if piece:
+            chunks.append(piece)
+        pos = end
+    return chunks
+
+
 def format_email_event_alert(event: EmailEvent) -> str:
     badge_map = {
         "interview": "🎉 <b>Приглашение / Собеседование!</b>",
@@ -75,12 +102,106 @@ def format_email_event_alert(event: EmailEvent) -> str:
     if event.matched_title or event.matched_company:
         meta = " · ".join(p for p in (event.matched_title, event.matched_company) if p)
         lines.append(f"Вакансия: <b>{_esc(meta)}</b>")
+    if event.mailbox:
+        lines.append(f"Ящик: <code>{_esc(event.mailbox)}</code>")
     lines.append(f"От: <code>{_esc(event.sender[:120])}</code>")
     lines.append(f"Тема: <b>{_esc(event.subject[:200])}</b>")
-    if event.snippet:
-        lines.append("")
-        lines.append(f"<i>{_esc(event.snippet[:400])}</i>")
+
+    is_truncated = bool(
+        event.full_body and len(event.full_body) > len(event.snippet) + 20
+    )
+    footer = "\n\n<i>(письмо длинное — нажми «Показать целиком»)</i>" if is_truncated else ""
+    header = "\n".join(lines)
+    body_text = (event.snippet or "").strip()
+    if body_text:
+        budget = max(200, 3950 - len(header) - len(footer) - 12)
+        if len(body_text) > budget:
+            body_text = body_text[: budget - 3].rstrip() + "..."
+            if not footer:
+                footer = "\n\n<i>(письмо длинное — нажми «Показать целиком»)</i>"
+        return f"{header}\n\n<i>{_esc(body_text)}</i>{footer}"[:3950]
+    return f"{header}{footer}"[:3950]
+
+
+def build_email_event_keyboard(event: EmailEvent) -> InlineKeyboardMarkup | None:
+    if event.email_rowid is None:
+        return None
+    has_more = bool(
+        (event.full_body and len(event.full_body) > len(event.snippet) + 20)
+        or event.snippet.endswith("...")
+    )
+    if not has_more:
+        return None
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="📄 Показать целиком",
+                    callback_data=f"email:{event.email_rowid}",
+                )
+            ]
+        ]
+    )
+
+
+def format_manual_apply_alert(
+    vacancy_id: int, scored: ScoredVacancy, outcome: ApplyOutcome
+) -> str:
+    blocker_badges = {
+        "captcha": "🧩 Капча",
+        "auth": "🔑 Нужен вход",
+        "external_site": "🌐 Внешний сайт",
+        "test_task": "🧪 Тестовое задание",
+        "extra_fields": "📝 Доп. поля анкеты",
+        "file_upload": "📎 Загрузка файла",
+        "phishing": "🚨 Антифишинг",
+        "other": "✋ Ручной отклик",
+    }
+    badge = blocker_badges.get(outcome.blocker_type, "✋ Ручной отклик")
+    v = scored.vacancy
+    score_part = f" · ⭐ {scored.score}/10" if scored.score is not None else ""
+    lines = [
+        f"✋ <b>Нужен ручной отклик</b> · {badge}{score_part}",
+        f"Вакансия: <b>{_esc(v.title)}</b>",
+    ]
+    if v.company:
+        lines.append(f"Компания: {_esc(v.company)}")
+    if outcome.reason:
+        lines.append(f"Причина: {_esc(outcome.reason)}")
+    steps = outcome.manual_steps or ["Открыть ссылку ниже и завершить отклик вручную"]
+    lines.append("")
+    lines.append("<b>Что сделать руками:</b>")
+    for idx, step in enumerate(steps[:5], start=1):
+        lines.append(f"{idx}. {_esc(step)}")
     return "\n".join(lines)[:3950]
+
+
+def build_manual_apply_keyboard(
+    vacancy_id: int, scored: ScoredVacancy, outcome: ApplyOutcome
+) -> InlineKeyboardMarkup:
+    v = scored.vacancy
+    action_url = outcome.action_url or v.url
+    top_row: list[InlineKeyboardButton] = []
+    if action_url and action_url.startswith(("http://", "https://")):
+        top_row.append(InlineKeyboardButton(text="🔗 Открыть форму/сайт", url=action_url))
+    if (
+        v.contact
+        and v.contact.startswith(("http://", "https://"))
+        and v.contact != action_url
+    ):
+        top_row.append(InlineKeyboardButton(text="💬 Написать HR", url=v.contact))
+
+    rows: list[list[InlineKeyboardButton]] = []
+    if top_row:
+        rows.append(top_row)
+    rows.append(
+        [
+            InlineKeyboardButton(text="📝 Письмо", callback_data=f"letter:{vacancy_id}"),
+            InlineKeyboardButton(text="✅ Откликнулся", callback_data=f"apply:{vacancy_id}"),
+            InlineKeyboardButton(text="❌ Скрыть", callback_data=f"skip:{vacancy_id}"),
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def build_vacancy_keyboard(vacancy_id: int, url: str, contact: str = "") -> InlineKeyboardMarkup:
@@ -107,6 +228,7 @@ class BotRuntimeState:
     def __init__(self, auto_apply_enabled: bool = False) -> None:
         self.paused: bool = False
         self.auto_apply_enabled: bool = auto_apply_enabled
+        self.auto_apply_resume_at: float | None = None
         self.scan_lock = asyncio.Lock()
 
 
@@ -170,17 +292,18 @@ def create_bot_and_dispatcher(
                 f"Детали: {_esc(outcome.reason)}"
             )
         elif outcome.status == "needs_manual":
-            msg = (
-                f"✋ <b>Нужен ручной отклик</b>\n"
-                f"Вакансия: <b>{title}</b>\n"
-                f"Причина: {_esc(outcome.reason)}"
-            )
+            msg = format_manual_apply_alert(vacancy_id, scored, outcome)
+            kb = build_manual_apply_keyboard(vacancy_id, scored, outcome)
+            await _send_with_retry(msg, reply_markup=kb)
+            return
         elif outcome.status == "captcha_or_auth":
             runtime.auto_apply_enabled = False
+            runtime.auto_apply_resume_at = time.time() + 3600
             msg = (
-                f"🛑 <b>Автоотклики поставлены на паузу!</b>\n"
+                f"🛑 <b>Автоотклики на паузе на 60 мин</b>\n"
                 f"Причина: {_esc(outcome.reason)}\n"
-                f"Проверь вход через <code>--login-hh</code>, затем включи снова: /auto_on"
+                f"Через час бот сам проверит сессию и попробует продолжить. "
+                f"Если сессия истекла — обнови вход через <code>--login-hh</code> и нажми /auto_on."
             )
         else:
             return
@@ -190,7 +313,10 @@ def create_bot_and_dispatcher(
         if event.category == "rejection":
             # Quietly recorded in SQLite stats without noisy alert
             return
-        await _send_with_retry(format_email_event_alert(event))
+        await _send_with_retry(
+            format_email_event_alert(event),
+            reply_markup=build_email_event_keyboard(event),
+        )
 
     @router.message(Command("start"))
     async def cmd_start(message: Message) -> None:
@@ -200,6 +326,7 @@ def create_bot_and_dispatcher(
             "<b>ML Job Radar запущен.</b>\n\n"
             "Команды:\n"
             "/scan — запустить поиск прямо сейчас\n"
+            "/manual — очередь ручных откликов\n"
             "/check_mail — проверить ответы в почте сейчас\n"
             "/stats — воронка откликов и ответов\n"
             "/status — статус источников, автооткликов и почты\n"
@@ -244,6 +371,11 @@ def create_bot_and_dispatcher(
             if settings.imap_enabled
             else "⏸ ВЫКЛ (нет IMAP_USER/IMAP_PASSWORD в .env)"
         )
+        gmail_mode = (
+            f"▶️ ВКЛ ({_esc(settings.gmail_imap_user)})"
+            if settings.gmail_imap_enabled
+            else "⏸ ВЫКЛ (опционально: GMAIL_IMAP_*)"
+        )
         await message.answer(
             f"<b>Статус:</b> {'⏸ На паузе' if runtime.paused else '▶️ Активен'}\n"
             f"• Интервал: каждые {settings.scan_interval_minutes} мин\n"
@@ -252,7 +384,8 @@ def create_bot_and_dispatcher(
             f"• HH.ru + Habr RSS: вкл\n"
             f"• Telegram-каналы: {tg_mode}\n"
             f"• Автоотклик HH: {auto_mode}\n"
-            f"• Почта (IMAP): {imap_mode}"
+            f"• Почта Яндекс (IMAP): {imap_mode}\n"
+            f"• Почта Gmail (IMAP): {gmail_mode}"
         )
 
     @router.message(Command("auto_on"))
@@ -260,6 +393,7 @@ def create_bot_and_dispatcher(
         if not _is_owner(message.from_user.id if message.from_user else None):
             return
         runtime.auto_apply_enabled = True
+        runtime.auto_apply_resume_at = None
         mode = "DRY-RUN (без финальной отправки)" if settings.auto_apply_dry_run else "БОЕВОЙ"
         await message.answer(
             f"▶️ Автоотклик на HH включён ({mode}, порог ≥ {settings.auto_apply_min_score}/10, лимит {settings.auto_apply_daily_limit}/день)."
@@ -276,14 +410,37 @@ def create_bot_and_dispatcher(
     async def cmd_check_mail(message: Message) -> None:
         if not _is_owner(message.from_user.id if message.from_user else None):
             return
-        if not settings.imap_enabled:
-            await message.answer("Почта не настроена: добавь `IMAP_USER` и `IMAP_PASSWORD` (пароль приложения Яндекса) в `.env`.")
+        if not settings.any_imap_enabled:
+            await message.answer(
+                "Почта не настроена: добавь <code>IMAP_USER</code>/<code>IMAP_PASSWORD</code> "
+                "или <code>GMAIL_IMAP_USER</code>/<code>GMAIL_IMAP_PASSWORD</code> в <code>.env</code>."
+            )
             return
         await message.answer("📬 Проверяю почту (read-only)...")
         events = await check_email_replies(settings, db)
         for ev in events:
             await send_email_event(ev)
         await message.answer(f"✅ Проверка почты завершена. Новых событий по вакансиям: {len(events)}.")
+
+    @router.message(Command("manual"))
+    async def cmd_manual(message: Message) -> None:
+        if not _is_owner(message.from_user.id if message.from_user else None):
+            return
+        rows = db.get_needs_manual_vacancies(limit=10)
+        if not rows:
+            await message.answer("✅ Очередь ручных откликов пуста.")
+            return
+        await message.answer(f"✋ <b>Очередь ручных откликов ({len(rows)}):</b>")
+        for row in rows:
+            score_str = f"⭐ {row['score']}/10" if row.get("score") is not None else "без оценки"
+            company = f" · {_esc(row['company'])}" if row.get("company") else ""
+            reason = row.get("employer_reply_snippet") or "Требуется ручной отклик"
+            card = (
+                f"<b>{_esc(row['title'])}</b>{company} ({score_str})\n"
+                f"Причина: {_esc(reason[:400])}"
+            )
+            kb = build_vacancy_keyboard(int(row["id"]), row.get("url", ""), row.get("contact", ""))
+            await message.answer(card, reply_markup=kb, disable_web_page_preview=True)
 
     @router.message(Command("pause"))
     async def cmd_pause(message: Message) -> None:
@@ -327,6 +484,28 @@ def create_bot_and_dispatcher(
             f"Собрано: {stats.collected} · Новых: {stats.new} · "
             f"Прошли фильтр: {stats.prefiltered} · Прислано: {stats.sent}{auto_line}{err_line}"
         )
+
+    @router.callback_query(F.data.startswith("email:"))
+    async def cb_email_full(callback: CallbackQuery) -> None:
+        if not _is_owner(callback.from_user.id):
+            await callback.answer()
+            return
+        try:
+            email_rowid = int(callback.data.split(":", 1)[1])
+        except ValueError:
+            await callback.answer("Некорректный ID письма", show_alert=True)
+            return
+        row = db.get_processed_email_by_rowid(email_rowid)
+        body_text = (row.get("body_text") or "").strip() if row else ""
+        if not row or not body_text:
+            await callback.answer("Полный текст письма не найден", show_alert=True)
+            return
+        chunks = _split_text_chunks(body_text, chunk_size=3700)
+        subject = (row.get("subject") or "")[:200]
+        for idx, chunk in enumerate(chunks):
+            prefix = f"📄 <b>{_esc(subject)}</b>\n\n" if idx == 0 else ""
+            await callback.message.answer(f"{prefix}{_esc(chunk)}", disable_web_page_preview=True)
+        await callback.answer("Письмо показано целиком")
 
     @router.callback_query(F.data.startswith("letter:"))
     async def cb_letter(callback: CallbackQuery) -> None:

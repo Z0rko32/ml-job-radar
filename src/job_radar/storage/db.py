@@ -79,6 +79,7 @@ class JobDatabase:
                     subject TEXT NOT NULL DEFAULT '',
                     category TEXT NOT NULL DEFAULT 'other',
                     vacancy_id INTEGER,
+                    body_text TEXT NOT NULL DEFAULT '',
                     processed_at TEXT NOT NULL
                 );
 
@@ -126,6 +127,13 @@ class JobDatabase:
             if "is_fallback" not in outreach_cols:
                 conn.execute(
                     "ALTER TABLE outreach_targets ADD COLUMN is_fallback INTEGER NOT NULL DEFAULT 0"
+                )
+            email_cols = {
+                row["name"] for row in conn.execute("PRAGMA table_info(processed_emails)").fetchall()
+            }
+            if "body_text" not in email_cols:
+                conn.execute(
+                    "ALTER TABLE processed_emails ADD COLUMN body_text TEXT NOT NULL DEFAULT ''"
                 )
 
     def is_duplicate(self, vacancy: Vacancy) -> bool:
@@ -298,17 +306,54 @@ class JobDatabase:
         subject: str,
         category: str,
         vacancy_id: int | None = None,
-    ) -> None:
+        body_text: str = "",
+    ) -> int:
         now = datetime.now(timezone.utc).isoformat()
         with self._connect() as conn:
             conn.execute(
                 """
                 INSERT OR IGNORE INTO processed_emails
-                    (uid, sender, subject, category, vacancy_id, processed_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                    (uid, sender, subject, category, vacancy_id, body_text, processed_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (uid, sender[:200], subject[:300], category, vacancy_id, now),
+                (uid, sender[:200], subject[:300], category, vacancy_id, body_text[:20000], now),
             )
+            row = conn.execute(
+                "SELECT rowid FROM processed_emails WHERE uid = ?",
+                (uid,),
+            ).fetchone()
+            return int(row[0]) if row is not None else 0
+
+    def get_processed_email_by_rowid(self, email_rowid: int) -> dict | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT rowid, uid, sender, subject, category, vacancy_id, body_text, processed_at
+                FROM processed_emails
+                WHERE rowid = ?
+                """,
+                (email_rowid,),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def get_needs_manual_vacancies(self, limit: int = 15) -> list[dict]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM vacancies
+                WHERE status = 'needs_manual'
+                ORDER BY last_event_at DESC, id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            result = []
+            for r in rows:
+                d = dict(r)
+                d["summary"] = json.loads(d["summary_json"])
+                d["scam_flags"] = json.loads(d["scam_flags_json"])
+                result.append(d)
+            return result
 
     def get_vacancy(self, vacancy_id: int) -> dict | None:
         with self._connect() as conn:
