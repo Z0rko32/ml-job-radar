@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+import re
 from collections.abc import Awaitable, Callable
+from datetime import datetime, timedelta, timezone
 
 import httpx
 
@@ -12,6 +14,7 @@ from job_radar.applier.google_forms import apply_google_form
 from job_radar.applier.habr_playwright import apply_habr_vacancy
 from job_radar.applier.hh_playwright import apply_hh_vacancy
 from job_radar.applier.telegram_dm import apply_telegram_dm
+from job_radar.applier.yandex_forms import apply_yandex_form
 from job_radar.collectors.habr import collect_habr
 from job_radar.collectors.hh import collect_hh, fetch_hh_vacancy_meta
 from job_radar.collectors.telegram_ch import collect_telegram, extract_apply_target
@@ -38,6 +41,44 @@ def _interleave_batches(batches: list[list[Vacancy]]) -> list[Vacancy]:
     return result
 
 
+_QUIET_HOURS_RE = re.compile(r"^\s*(\d{1,2}):(\d{2})\s*[-–]\s*(\d{1,2}):(\d{2})\s*$")
+
+
+def is_in_quiet_hours(
+    quiet_hours: str,
+    tz_offset_hours: int = 3,
+    now_utc: datetime | None = None,
+) -> bool:
+    """Return True if local time falls inside HH:MM-HH:MM window (supports midnight wrap)."""
+    m = _QUIET_HOURS_RE.match(quiet_hours or "")
+    if not m:
+        return False
+    sh, sm, eh, em = (int(x) for x in m.groups())
+    if not (0 <= sh <= 23 and 0 <= sm <= 59 and 0 <= eh <= 23 and 0 <= em <= 59):
+        return False
+    start_min = sh * 60 + sm
+    end_min = eh * 60 + em
+    if start_min == end_min:
+        return False
+    ref_utc = now_utc or datetime.now(timezone.utc)
+    if ref_utc.tzinfo is None:
+        ref_utc = ref_utc.replace(tzinfo=timezone.utc)
+    local_dt = ref_utc.astimezone(timezone(timedelta(hours=tz_offset_hours)))
+    cur_min = local_dt.hour * 60 + local_dt.minute
+    if start_min < end_min:
+        return start_min <= cur_min < end_min
+    return cur_min >= start_min or cur_min < end_min
+
+
+def is_urgent_vacancy(scored: ScoredVacancy) -> bool:
+    """High-score (>=8) and BigTech vacancies bypass quiet hours."""
+    if scored.score is not None and scored.score >= 8:
+        return True
+    if "[bigtech]" in (scored.vacancy.company or "").lower():
+        return True
+    return False
+
+
 async def run_scan_cycle(
     settings: Settings,
     profile: ProfileConfig,
@@ -45,11 +86,16 @@ async def run_scan_cycle(
     on_match: MatchCallback | None = None,
     auto_apply_allowed: bool = False,
     on_apply_event: ApplyEventCallback | None = None,
+    now_utc: datetime | None = None,
 ) -> RunStats:
     stats = RunStats()
     batches: list[list[Vacancy]] = []
+    quiet_now = is_in_quiet_hours(
+        settings.quiet_hours, settings.quiet_hours_tz_offset, now_utc=now_utc
+    )
+    blacklisted = db.get_blacklisted_company_norms()
 
-    # Retry any previously undelivered notifications (e.g. transient proxy drop)
+    # Retry any previously undelivered notifications (deferring non-urgent during quiet hours)
     if on_match is not None:
         for row in db.get_pending_notifications():
             pending_scored = ScoredVacancy(
@@ -71,6 +117,8 @@ async def run_scan_cycle(
                 scam_flags=row["scam_flags"],
                 llm_used=bool(row["llm_used"]),
             )
+            if quiet_now and not is_urgent_vacancy(pending_scored):
+                continue
             try:
                 await on_match(int(row["id"]), pending_scored)
                 db.update_status(int(row["id"]), "sent")
@@ -103,6 +151,7 @@ async def run_scan_cycle(
         can_auto_apply_hh = auto_apply_allowed
         can_auto_apply_habr = auto_apply_allowed
         can_auto_apply_gform = auto_apply_allowed
+        can_auto_apply_yform = auto_apply_allowed
         can_auto_apply_email = auto_apply_allowed
         can_auto_apply_tg_dm = auto_apply_allowed and settings.tg_dm_enabled
 
@@ -111,7 +160,7 @@ async def run_scan_cycle(
                 continue
             stats.new += 1
 
-            pf = evaluate_vacancy(vacancy, profile)
+            pf = evaluate_vacancy(vacancy, profile, blacklisted_companies=blacklisted)
             if not pf.passed:
                 rejected = ScoredVacancy(
                     vacancy=vacancy,
@@ -149,7 +198,7 @@ async def run_scan_cycle(
                         vacancy.company = str(meta["company"])
                     if meta.get("description"):
                         vacancy.description = str(meta["description"])
-                    pf = evaluate_vacancy(vacancy, profile)
+                    pf = evaluate_vacancy(vacancy, profile, blacklisted_companies=blacklisted)
                     if not pf.passed:
                         rejected = ScoredVacancy(
                             vacancy=vacancy,
@@ -167,10 +216,18 @@ async def run_scan_cycle(
             scored = await score_vacancy(vacancy, profile, settings, pf.scam_flags, client)
 
             should_send = scored.score is None or scored.score >= settings.min_score
-            status = "sent" if should_send else "rejected"
+            defer_quiet = should_send and quiet_now and not is_urgent_vacancy(scored)
+            if not should_send:
+                status = "rejected"
+            elif defer_quiet:
+                status = "pending_notify"
+            else:
+                status = "sent"
             vacancy_id = db.save_vacancy(scored, status=status)
 
             if should_send:
+                if defer_quiet:
+                    continue
                 if on_match is not None:
                     try:
                         await on_match(vacancy_id, scored)
@@ -209,6 +266,10 @@ async def run_scan_cycle(
                     under_kind_limit = True
                 elif target_kind == "google_form":
                     source_allowed = can_auto_apply_gform
+                    min_score_needed = settings.auto_apply_min_score
+                    under_kind_limit = True
+                elif target_kind == "yandex_form":
+                    source_allowed = can_auto_apply_yform
                     min_score_needed = settings.auto_apply_min_score
                     under_kind_limit = True
                 else:
@@ -260,6 +321,10 @@ async def run_scan_cycle(
                         outcome = await apply_google_form(
                             vacancy, target_value, settings, profile
                         )
+                    elif target_kind == "yandex_form":
+                        outcome = await apply_yandex_form(
+                            vacancy, target_value, settings, profile
+                        )
                     elif target_kind == "email":
                         outcome = await apply_email_vacancy(
                             vacancy, target_value, scored.cover_letter, settings, profile
@@ -287,6 +352,8 @@ async def run_scan_cycle(
                             can_auto_apply_habr = False
                         elif target_kind == "google_form":
                             can_auto_apply_gform = False
+                        elif target_kind == "yandex_form":
+                            can_auto_apply_yform = False
                         elif target_kind == "email":
                             can_auto_apply_email = False
                         else:

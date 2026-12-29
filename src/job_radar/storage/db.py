@@ -8,6 +8,14 @@ from pathlib import Path
 from job_radar.models import RunStats, ScoredVacancy, Vacancy
 from job_radar.pipeline.dedup import compute_fingerprint, extract_canonical_urls
 
+_BIGTECH_PREFIX_RE = __import__("re").compile(r"^\s*\[bigtech\]\s*", __import__("re").IGNORECASE)
+
+
+def normalize_company_name(name: str) -> str:
+    cleaned = _BIGTECH_PREFIX_RE.sub("", name or "")
+    cleaned = " ".join(cleaned.strip().lower().split())
+    return cleaned
+
 _VACANCY_MIGRATION_COLUMNS = {
     "applied_at": "TEXT NOT NULL DEFAULT ''",
     "apply_mode": "TEXT NOT NULL DEFAULT ''",
@@ -112,6 +120,12 @@ class JobDatabase:
                     updated_at TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_outreach_status ON outreach_targets(status);
+
+                CREATE TABLE IF NOT EXISTS blacklisted_companies (
+                    company_norm TEXT PRIMARY KEY,
+                    company_display TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
                 """
             )
             # Safe idempotent migration for existing databases
@@ -354,6 +368,51 @@ class JobDatabase:
                 d["scam_flags"] = json.loads(d["scam_flags_json"])
                 result.append(d)
             return result
+
+    def add_blacklisted_company(self, company: str) -> str:
+        norm = normalize_company_name(company)
+        if not norm:
+            return ""
+        display = _BIGTECH_PREFIX_RE.sub("", company or "").strip() or norm
+        now = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO blacklisted_companies (company_norm, company_display, created_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(company_norm) DO UPDATE SET company_display = excluded.company_display
+                """,
+                (norm, display, now),
+            )
+        return norm
+
+    def remove_blacklisted_company(self, company: str) -> bool:
+        norm = normalize_company_name(company)
+        if not norm:
+            return False
+        with self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM blacklisted_companies WHERE company_norm = ?",
+                (norm,),
+            )
+            return cur.rowcount > 0
+
+    def clear_blacklisted_companies(self) -> int:
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM blacklisted_companies")
+            return cur.rowcount
+
+    def get_blacklisted_companies(self) -> list[dict]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT company_norm, company_display, created_at FROM blacklisted_companies ORDER BY company_display ASC"
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_blacklisted_company_norms(self) -> set[str]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT company_norm FROM blacklisted_companies").fetchall()
+            return {str(r["company_norm"]) for r in rows}
 
     def get_vacancy(self, vacancy_id: int) -> dict | None:
         with self._connect() as conn:

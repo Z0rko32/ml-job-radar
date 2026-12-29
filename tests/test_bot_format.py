@@ -1,5 +1,6 @@
 from job_radar.bot.app import (
     _split_text_chunks,
+    append_apply_status_to_card,
     build_email_event_keyboard,
     build_manual_apply_keyboard,
     build_vacancy_keyboard,
@@ -135,3 +136,23 @@ def test_split_text_chunks_preserves_content():
     assert all(len(c) <= 3800 for c in chunks)
     assert "Блок 0:" in chunks[0]
     assert "Блок 11:" in chunks[-1]
+
+
+def test_build_vacancy_keyboard_blacklist_button_and_append_status():
+    kb_no_co = build_vacancy_keyboard(7, "https://hh.ru/vacancy/7", "https://t.me/hr_ml")
+    cb_no_co = [b.callback_data for row in kb_no_co.inline_keyboard for b in row if b.callback_data]
+    assert not any(c.startswith("ban_co:") for c in cb_no_co)
+
+    kb_co = build_vacancy_keyboard(7, "https://hh.ru/vacancy/7", "", company="AcmeAI")
+    cb_co = [b.callback_data for row in kb_co.inline_keyboard for b in row if b.callback_data]
+    assert "ban_co:7" in cb_co
+
+    short_card = "<b>Junior ML</b>"
+    updated = append_apply_status_to_card(short_card, "🚀 <b>Автоотклик отправлен</b>")
+    assert "Junior ML" in updated
+    assert "Автоотклик отправлен" in updated
+
+    huge_card = "X" * 4000
+    updated_huge = append_apply_status_to_card(huge_card, "🚀 <b>OK</b>")
+    assert len(updated_huge) <= 3950
+    assert updated_huge.endswith("🚀 <b>OK</b>")

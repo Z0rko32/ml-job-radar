@@ -4,6 +4,7 @@ import re
 
 from job_radar.config import ProfileConfig
 from job_radar.models import PrefilterResult, Vacancy
+from job_radar.storage.db import normalize_company_name
 
 _SALARY_RUB_RE = re.compile(
     r"(\d[\d\s\u00a0]{4,8})\s*(?:₽|руб|rub|р\b)",
@@ -40,6 +41,7 @@ _RF_MENTION_RE = re.compile(r"(?:\bрф\b|росси|москв|ростов|с�
 _MIDDLE_ONLY_PATTERNS = {r"\bmiddle\b", r"\bмидл\b", r"\bмиддл\b"}
 _TG_APPLY_LINK_RE = re.compile(
     r"(?:hh\.ru/vacancy/\d+|career\.habr\.com/vacancies/\d+|forms\.gle/|docs\.google\.com/forms|"
+    r"forms\.yandex\.(?:ru|com)/|"
     r"huntflow\.|potok\.io|talantix\.|rabota\.ru|superjob\.ru|avito\.ru|"
     r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})",
     re.IGNORECASE,
@@ -67,7 +69,15 @@ def _extract_max_salary_rub(text: str) -> int | None:
     return max(amounts) if amounts else None
 
 
-def evaluate_vacancy(vacancy: Vacancy, profile: ProfileConfig) -> PrefilterResult:
+def evaluate_vacancy(
+    vacancy: Vacancy,
+    profile: ProfileConfig,
+    blacklisted_companies: set[str] | None = None,
+) -> PrefilterResult:
+    if blacklisted_companies and vacancy.company:
+        if normalize_company_name(vacancy.company) in blacklisted_companies:
+            return PrefilterResult(passed=False, reason=f"blacklisted_company:{vacancy.company}")
+
     f = profile.filters
     title_l = vacancy.title.lower()
     desc_l = vacancy.description.lower()

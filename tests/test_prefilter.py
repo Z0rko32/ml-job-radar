@@ -207,3 +207,31 @@ def test_passes_ai_solutions_and_prompt_roles_without_matching_driver(profile):
     )
     assert r_driver.passed is False
     assert r_driver.reason == "not_ml_ds_role"
+
+
+def test_tg_post_with_yandex_form_passes_without_handle(profile):
+    v = Vacancy(
+        source="telegram:datajob",
+        external_id="yf1",
+        title="Стажёр ML Engineer",
+        company="ML Startup",
+        url="https://t.me/datajob/999",
+        description="Удалённо. Python, PyTorch. Анкета: https://forms.yandex.ru/u/abc123/",
+        contact="",
+    )
+    r = evaluate_vacancy(v, profile)
+    assert r.passed is True
+
+
+def test_blacklisted_company_rejected_ignoring_prefix_and_case(profile):
+    v = Vacancy(
+        source="hh",
+        external_id="bl1",
+        title="Junior ML Engineer",
+        company="[BigTech] Bad Agency",
+        url="https://hh.ru/vacancy/bl1",
+        description="Удалённо. Python, PyTorch.",
+    )
+    r = evaluate_vacancy(v, profile, blacklisted_companies={"bad agency"})
+    assert r.passed is False
+    assert r.reason.startswith("blacklisted_company:")

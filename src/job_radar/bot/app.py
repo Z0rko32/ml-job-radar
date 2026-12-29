@@ -204,7 +204,19 @@ def build_manual_apply_keyboard(
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def build_vacancy_keyboard(vacancy_id: int, url: str, contact: str = "") -> InlineKeyboardMarkup:
+def append_apply_status_to_card(card_html: str, status_line: str) -> str:
+    """Append an auto-apply status block to an existing vacancy card within Telegram limits."""
+    suffix = f"\n\n{status_line.strip()}"
+    base = (card_html or "").rstrip()
+    max_base = max(0, 3950 - len(suffix))
+    if len(base) > max_base:
+        base = base[: max(0, max_base - 3)].rstrip() + "..."
+    return f"{base}{suffix}"[:3950]
+
+
+def build_vacancy_keyboard(
+    vacancy_id: int, url: str, contact: str = "", company: str = ""
+) -> InlineKeyboardMarkup:
     top_row: list[InlineKeyboardButton] = []
     if url and url.startswith(("http://", "https://")):
         top_row.append(InlineKeyboardButton(text="🔗 Открыть вакансию", url=url))
@@ -214,13 +226,16 @@ def build_vacancy_keyboard(vacancy_id: int, url: str, contact: str = "") -> Inli
     rows: list[list[InlineKeyboardButton]] = []
     if top_row:
         rows.append(top_row)
-    rows.append(
-        [
-            InlineKeyboardButton(text="📝 Письмо", callback_data=f"letter:{vacancy_id}"),
-            InlineKeyboardButton(text="✅ Откликнулся", callback_data=f"apply:{vacancy_id}"),
-            InlineKeyboardButton(text="❌ Скрыть", callback_data=f"skip:{vacancy_id}"),
-        ]
-    )
+    action_row = [
+        InlineKeyboardButton(text="📝 Письмо", callback_data=f"letter:{vacancy_id}"),
+        InlineKeyboardButton(text="✅ Откликнулся", callback_data=f"apply:{vacancy_id}"),
+        InlineKeyboardButton(text="❌ Скрыть", callback_data=f"skip:{vacancy_id}"),
+    ]
+    rows.append(action_row)
+    if company and company.strip():
+        rows.append(
+            [InlineKeyboardButton(text="🚫 Компания", callback_data=f"ban_co:{vacancy_id}")]
+        )
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -230,6 +245,7 @@ class BotRuntimeState:
         self.auto_apply_enabled: bool = auto_apply_enabled
         self.auto_apply_resume_at: float | None = None
         self.scan_lock = asyncio.Lock()
+        self.sent_card_messages: dict[int, tuple[int, str]] = {}
 
 
 def create_bot_and_dispatcher(
@@ -251,41 +267,108 @@ def create_bot_and_dispatcher(
     def _is_owner(user_id: int | None) -> bool:
         return settings.tg_owner_id != 0 and user_id == settings.tg_owner_id
 
-    async def _send_with_retry(text: str, reply_markup: InlineKeyboardMarkup | None = None) -> None:
+    async def _send_with_retry(
+        text: str, reply_markup: InlineKeyboardMarkup | None = None
+    ) -> Message:
         last_exc: Exception | None = None
         for attempt, delay in enumerate((0, 2, 5), start=1):
             if delay:
                 await asyncio.sleep(delay)
             try:
-                await bot.send_message(
+                return await bot.send_message(
                     chat_id=settings.tg_owner_id,
                     text=text,
                     reply_markup=reply_markup,
                     disable_web_page_preview=True,
                 )
-                return
             except Exception as exc:
                 last_exc = exc
                 logger.warning("Telegram send attempt %d/3 failed: %r", attempt, exc)
-        if last_exc is not None:
-            raise last_exc
+        assert last_exc is not None
+        raise last_exc
+
+    def _build_applied_keyboard(vacancy_id: int, url: str, contact: str = "") -> InlineKeyboardMarkup | None:
+        kept_rows: list[list[InlineKeyboardButton]] = []
+        top: list[InlineKeyboardButton] = []
+        if url and url.startswith(("http://", "https://")):
+            top.append(InlineKeyboardButton(text="🔗 Открыть вакансию", url=url))
+        if contact and contact.startswith(("http://", "https://")) and contact != url:
+            top.append(InlineKeyboardButton(text="💬 Написать HR", url=contact))
+        if top:
+            kept_rows.append(top)
+        kept_rows.append(
+            [InlineKeyboardButton(text="📝 Письмо (✅ Ждём ответа)", callback_data=f"letter:{vacancy_id}")]
+        )
+        return InlineKeyboardMarkup(inline_keyboard=kept_rows) if kept_rows else None
 
     async def send_match(vacancy_id: int, scored: ScoredVacancy) -> None:
         text = format_vacancy_card(vacancy_id, scored)
-        kb = build_vacancy_keyboard(vacancy_id, scored.vacancy.url, scored.vacancy.contact)
-        await _send_with_retry(text, reply_markup=kb)
+        kb = build_vacancy_keyboard(
+            vacancy_id, scored.vacancy.url, scored.vacancy.contact, scored.vacancy.company
+        )
+        msg = await _send_with_retry(text, reply_markup=kb)
+        if msg and getattr(msg, "message_id", None):
+            runtime.sent_card_messages[vacancy_id] = (msg.message_id, text)
+            if len(runtime.sent_card_messages) > 200:
+                oldest = next(iter(runtime.sent_card_messages))
+                runtime.sent_card_messages.pop(oldest, None)
 
     async def send_apply_event(vacancy_id: int, scored: ScoredVacancy, outcome: ApplyOutcome) -> None:
         title = _esc(scored.vacancy.title)
         used = db.count_auto_applied_today()
         limit = settings.auto_apply_daily_limit
         if outcome.status == "applied":
+            status_line = (
+                f"🚀 <b>Автоотклик отправлен ({used}/{limit} за сегодня)</b> · "
+                f"<code>waiting_reply</code>"
+            )
+            saved = runtime.sent_card_messages.get(vacancy_id)
+            if saved:
+                msg_id, card_html = saved
+                updated_text = append_apply_status_to_card(card_html, status_line)
+                updated_kb = _build_applied_keyboard(
+                    vacancy_id, scored.vacancy.url, scored.vacancy.contact
+                )
+                try:
+                    await bot.edit_message_text(
+                        chat_id=settings.tg_owner_id,
+                        message_id=msg_id,
+                        text=updated_text,
+                        reply_markup=updated_kb,
+                        disable_web_page_preview=True,
+                    )
+                    runtime.sent_card_messages[vacancy_id] = (msg_id, updated_text)
+                    return
+                except Exception as exc:
+                    logger.debug("Could not edit card %d in-place: %r", vacancy_id, exc)
             msg = (
                 f"🚀 <b>Автоотклик отправлен ({used}/{limit} за сегодня)</b>\n"
                 f"Вакансия: <b>{title}</b>\n"
                 f"Статус: <code>waiting_reply</code> (ждём ответа)"
             )
         elif outcome.status == "dry_run":
+            status_line = f"🧪 <b>[DRY-RUN]</b> {_esc(outcome.reason)}"
+            saved = runtime.sent_card_messages.get(vacancy_id)
+            if saved:
+                msg_id, card_html = saved
+                updated_text = append_apply_status_to_card(card_html, status_line)
+                try:
+                    await bot.edit_message_text(
+                        chat_id=settings.tg_owner_id,
+                        message_id=msg_id,
+                        text=updated_text,
+                        reply_markup=build_vacancy_keyboard(
+                            vacancy_id,
+                            scored.vacancy.url,
+                            scored.vacancy.contact,
+                            scored.vacancy.company,
+                        ),
+                        disable_web_page_preview=True,
+                    )
+                    runtime.sent_card_messages[vacancy_id] = (msg_id, updated_text)
+                    return
+                except Exception as exc:
+                    logger.debug("Could not edit dry-run card %d in-place: %r", vacancy_id, exc)
             msg = (
                 f"🧪 <b>[DRY-RUN] Автоотклик проверен (без отправки)</b>\n"
                 f"Вакансия: <b>{title}</b>\n"
@@ -327,6 +410,7 @@ def create_bot_and_dispatcher(
             "Команды:\n"
             "/scan — запустить поиск прямо сейчас\n"
             "/manual — очередь ручных откликов\n"
+            "/blacklist — чёрный список компаний\n"
             "/check_mail — проверить ответы в почте сейчас\n"
             "/stats — воронка откликов и ответов\n"
             "/status — статус источников, автооткликов и почты\n"
@@ -376,10 +460,18 @@ def create_bot_and_dispatcher(
             if settings.gmail_imap_enabled
             else "⏸ ВЫКЛ (опционально: GMAIL_IMAP_*)"
         )
+        quiet_label = (
+            f"{_esc(settings.quiet_hours)} (UTC+{settings.quiet_hours_tz_offset}, кроме HR, BigTech и ≥8/10)"
+            if settings.quiet_hours.strip()
+            else "выкл"
+        )
+        bl_count = len(db.get_blacklisted_company_norms())
         await message.answer(
             f"<b>Статус:</b> {'⏸ На паузе' if runtime.paused else '▶️ Активен'}\n"
             f"• Интервал: каждые {settings.scan_interval_minutes} мин\n"
             f"• Порог показа: ≥ {settings.min_score}/10\n"
+            f"• Тихие часы: {quiet_label}\n"
+            f"• Чёрный список компаний: {bl_count} (/blacklist)\n"
             f"• LLM: <code>{_esc(settings.llm_model)}</code>\n"
             f"• HH.ru + Habr RSS: вкл\n"
             f"• Telegram-каналы: {tg_mode}\n"
@@ -439,8 +531,66 @@ def create_bot_and_dispatcher(
                 f"<b>{_esc(row['title'])}</b>{company} ({score_str})\n"
                 f"Причина: {_esc(reason[:400])}"
             )
-            kb = build_vacancy_keyboard(int(row["id"]), row.get("url", ""), row.get("contact", ""))
+            kb = build_vacancy_keyboard(int(row["id"]), row.get("url", ""), row.get("contact", ""), row.get("company", ""))
             await message.answer(card, reply_markup=kb, disable_web_page_preview=True)
+
+    @router.message(Command("blacklist"))
+    async def cmd_blacklist(message: Message) -> None:
+        if not _is_owner(message.from_user.id if message.from_user else None):
+            return
+        raw_text = (message.text or "").strip()
+        parts = raw_text.split(maxsplit=2)
+        if len(parts) >= 2 and parts[1].lower() == "clear":
+            removed = db.clear_blacklisted_companies()
+            await message.answer(f"🗑 Чёрный список очищен (удалено: {removed}).")
+            return
+        if len(parts) >= 3 and parts[1].lower() == "remove":
+            target = parts[2].strip()
+            if db.remove_blacklisted_company(target):
+                await message.answer(f"✅ Компания «{_esc(target)}» удалена из чёрного списка.")
+            else:
+                await message.answer(f"Компания «{_esc(target)}» не найдена в чёрном списке.")
+            return
+
+        companies = db.get_blacklisted_companies()
+        if not companies:
+            await message.answer("🚫 Чёрный список компаний пуст.")
+            return
+        lines = [f"🚫 <b>Чёрный список компаний ({len(companies)}):</b>"]
+        for idx, item in enumerate(companies[:40], start=1):
+            lines.append(f"{idx}. {_esc(item['company_display'])}")
+        lines.append("\nУбрать одну: <code>/blacklist remove Название</code>")
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="🗑 Очистить ЧС", callback_data="bl_clear")]
+            ]
+        )
+        await message.answer("\n".join(lines), reply_markup=kb)
+
+    @router.callback_query(F.data == "bl_clear")
+    async def cb_blacklist_clear(callback: CallbackQuery) -> None:
+        if not _is_owner(callback.from_user.id):
+            await callback.answer()
+            return
+        removed = db.clear_blacklisted_companies()
+        await callback.message.edit_text(f"🗑 Чёрный список очищен (удалено: {removed}).")
+        await callback.answer("ЧС очищен")
+
+    @router.callback_query(F.data.startswith("ban_co:"))
+    async def cb_ban_company(callback: CallbackQuery) -> None:
+        if not _is_owner(callback.from_user.id):
+            await callback.answer()
+            return
+        vid = int(callback.data.split(":", 1)[1])
+        row = db.get_vacancy(vid)
+        company = (row.get("company") or "").strip() if row else ""
+        if not company:
+            await callback.answer("У этой вакансии не указана компания", show_alert=True)
+            return
+        db.add_blacklisted_company(company)
+        db.update_status(vid, "skipped")
+        await callback.message.edit_reply_markup(reply_markup=None)
+        await callback.answer(f"🚫 Компания «{company[:40]}» в чёрном списке", show_alert=True)
 
     @router.message(Command("pause"))
     async def cmd_pause(message: Message) -> None:

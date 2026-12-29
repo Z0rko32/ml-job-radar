@@ -101,6 +101,10 @@ class Settings(BaseSettings):
     tg_dm_delay_min_sec: int = 180
     tg_dm_delay_max_sec: int = 300
 
+    # Quiet hours for non-urgent vacancy notifications (empty disables quiet hours)
+    quiet_hours: str = "23:00-08:00"
+    quiet_hours_tz_offset: int = 3
+
     @field_validator("tg_api_id", "tg_owner_id", mode="before")
     @classmethod
     def _empty_str_to_default(cls, value: object, info) -> object:

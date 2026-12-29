@@ -109,3 +109,25 @@ def test_channel_cursors(tmp_path):
     assert db.get_channel_cursor("datajob") == 0
     db.set_channel_cursor("datajob", 4201)
     assert db.get_channel_cursor("datajob") == 4201
+
+
+def test_blacklisted_companies_crud(tmp_path):
+    db = JobDatabase(tmp_path / "test.db")
+    db.init()
+    assert db.get_blacklisted_company_norms() == set()
+
+    norm = db.add_blacklisted_company("[BigTech]  Spam  Corp ")
+    assert norm == "spam corp"
+    assert db.get_blacklisted_company_norms() == {"spam corp"}
+    items = db.get_blacklisted_companies()
+    assert len(items) == 1
+    assert items[0]["company_display"] == "Spam  Corp"
+
+    assert db.remove_blacklisted_company("SPAM CORP") is True
+    assert db.remove_blacklisted_company("nonexistent") is False
+    assert db.get_blacklisted_company_norms() == set()
+
+    db.add_blacklisted_company("A")
+    db.add_blacklisted_company("B")
+    assert db.clear_blacklisted_companies() == 2
+    assert db.get_blacklisted_company_norms() == set()
