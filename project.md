@@ -6,7 +6,7 @@
 - **Запуск:** включить **Happ** (`127.0.0.1:10809`) → запустить `run.bat` (Ollama `huihui_ai/qwen3.5-abliterated:9b` в `D:\AI_Models\Ollama`, `think: false`).
 
 ## Что уже работает
-- **Поиск (каждые 30 мин):** HH.ru (обычный + 11 БигТех-компаний), Хабр Карьера RSS, 13 TG-каналов (7 общих + 6 каналов стажировок БигТеха: `young_and_yandex`, `tinkoff_education`, `vkeducation`, `sbergraduate`, `ozoncamp`, `avitotech`) + `@hh_rabota_bot`.
+- **Поиск (каждые 30 мин):** HH.ru (обычный + 11 БигТех-компаний), Хабр Карьера RSS, 12 TG-каналов (7 общих + 5 каналов стажировок БигТеха: `young_and_yandex`, `tinkoff_education`, `sbergraduate`, `ozoncamp`, `avitotech`) + `@hh_rabota_bot`.
 - **Прямой мониторинг БигТех-порталов (`collectors/bigtech.py`, v1.6, раз в 6 ч):** независимые адаптеры для Яндекса (`yandex.ru/jobs/api/publications`), VK (`team.vk.company`), Ozon (`job-api.ozon.ru/v2/vacancy`) и Авито (`career.avito.com/publications/`) с изоляцией ошибок по каждому порталу. Все вакансии с прямых порталов помечаются как `manual_only` (сразу умный `needs_manual` алерт с прямой ссылкой и готовым сопроводительным, без попыток автоотклика).
 - **Фильтры и скоринг:** расширенные AI-фильтры (включая AI-решения, ИИ-агенты, вайбкодинг, GenAI), антискам, отсечка зарубежки и чистого Middle/Senior; локальный скоринг `qwen3.5:9b`.
 - **Автоотклики:**
